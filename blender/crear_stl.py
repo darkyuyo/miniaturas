@@ -20,6 +20,7 @@ from validar_stl import validar  # noqa: E402
 APOYO = 0.5  # Lo que esté a menos de esto del suelo se apoya en la base.
 SELLO = 0.15  # Radio con el que se cierran huecos si la malla está abierta.
 SALIENTE = (0.3, 1.3)  # Entre estos mm que sobresale una parte fina, se le exige de nada a todo el grosor.
+CANTO = 0.15  # Parte del engrosado que recibe el canto de una tela, donde solo cambiaría la silueta.
 RESTO = 0.5  # Las piezas sueltas de menos de estos mm³ se borran del resultado.
 MOTA = 1.0  # Y las de menos de estos mm de lado, antes de engrosarlas.
 MAX_VOXELES = 80e6
@@ -205,7 +206,12 @@ def unir(r, mallas):
         return campo, abierta
     # Las distancias por dentro de la unión ya no son exactas: se vuelven a medir.
     v, t = r.malla(campo)
-    return r.campo(v, sin_huecos(v, t)), abierta
+    return rellenar(r, campo, r.campo(v, sin_huecos(v, t))), abierta
+
+
+def rellenar(r, campo, macizo):
+    """Toma de "macizo" solo lo que está más adentro: volver a medir la superficie deja ondas."""
+    return np.where(macizo < campo - r.voxel / 2, macizo, campo)
 
 
 def cerrar(r, v, t):
@@ -219,12 +225,9 @@ def cerrar(r, v, t):
             # Si los huecos no cambian el volumen, se conserva la malla original, con más detalle.
             if (otro < 0).sum() > 1.1 * (campo < 0).sum():
                 campo, sellado = otro, True
-    # Una lámina más fina que un vóxel no tiene interior y saldría agujereada: se le da un mínimo.
-    hondo = por_ejes(np.maximum(-campo, 0), 1, np.maximum)
-    campo = np.where(hondo < 0.6 * r.voxel, np.minimum(campo, np.abs(campo) - 0.75 * r.voxel), campo)
     vc, tc = r.malla(campo)
     macizo = sin_huecos(vc, tc)
-    return (r.campo(vc, macizo) if len(macizo) < len(tc) else campo), sellado
+    return (rellenar(r, campo, r.campo(vc, macizo)) if len(macizo) < len(tc) else campo), sellado
 
 
 def por_ejes(a, radio, juntar):
@@ -255,19 +258,67 @@ def engrosar(r, campo, minimo, estricto):
     else:
         exigencia = np.ones(r.forma, np.float32)
     dentro = campo < 0.6 * r.voxel
-    if not (dentro & (exigencia > 0)).any():
+    # Medio grosor local: la mayor profundidad que hay cerca. Un filo junto a algo grueso sigue afilado.
+    medio = por_ejes(np.where(dentro, np.maximum(-campo, 0), 0), int(round(radio / r.voxel)), np.maximum)
+    # Pegada al cuerpo, una lámina más fina que un vóxel también necesita algo o saldría agujereada.
+    falta = np.maximum(exigencia * (radio - medio), 1.25 * r.voxel - medio)
+    falta = np.where(dentro, np.maximum(falta, 0), 0).astype(np.float32)
+    del medio, exigencia
+    if not falta.any():
         return campo, False
-    # Medio grosor local: la mayor profundidad que hay cerca.
-    medio = por_ejes(np.where(dentro, np.maximum(-campo, 0), 0), int(round(radio * 0.8 / r.voxel)), np.maximum)
-    falta = np.where(dentro, exigencia * np.maximum(radio - medio, 0), 0).astype(np.float32)
-    peso = dentro.astype(np.float32)
-    for _ in range(2):
-        falta, peso = por_ejes(falta, 3, np.add), por_ejes(peso, 3, np.add)
-        maximo = max(float(peso.max()), 1e-6)
-        falta /= maximo
-        peso /= maximo
+    # El empuje varía despacio: a media resolución basta, y así no deja bultos.
+    falta, peso = suavizar(reducir(falta)), suavizar(reducir(dentro.astype(np.float32)))
     empuje = np.divide(falta, peso, out=np.zeros_like(falta), where=peso > 1e-5)
-    return campo - np.minimum(empuje * 1.1, radio), True
+    return campo - np.minimum(ampliar(empuje * silueta(r, campo, empuje), campo.shape), radio), True
+
+
+def reducir(a):
+    """Media de cada bloque de 2x2x2."""
+    a = np.pad(a, [(0, n % 2) for n in a.shape], mode="edge")
+    for eje in range(3):
+        b = np.moveaxis(a, eje, 0)
+        a = np.moveaxis((b[::2] + b[1::2]) / 2, 0, eje)
+    return a
+
+
+def ampliar(a, forma):
+    """Deshace reducir() interpolando entre bloques."""
+    for eje in range(3):
+        b = np.moveaxis(a, eje, 0)
+        antes, despues = np.concatenate([b[:1], b[:-1]]), np.concatenate([b[1:], b[-1:]])
+        c = np.empty((len(b) * 2, *b.shape[1:]), np.float32)
+        c[::2], c[1::2] = b * 0.75 + antes * 0.25, b * 0.75 + despues * 0.25
+        a = np.moveaxis(c[: forma[eje]], 0, eje)
+    return a
+
+
+def suavizar(a, radio=2):
+    for _ in range(2):
+        a = por_ejes(a, radio, np.add) / (2 * radio + 1) ** 3
+    return a
+
+
+def silueta(r, campo, empuje):
+    """Cuánto del empuje recibe cada punto según hacia dónde mira.
+
+    Una tela engorda por sus dos caras y no por el canto, para no convertir sus bordes en
+    cordones. Un cordón, que no tiene caras, engorda por igual.
+    """
+    c = reducir(campo)
+    g = np.stack(np.gradient(c, 2 * r.voxel)).astype(np.float32)
+    g *= (c > 0) & (c < 4 * r.voxel)
+    zona = (empuje > 0.01) & (c > -4 * r.voxel)
+    pares = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)]
+    j = np.empty((int(zona.sum()), 3, 3), np.float32)
+    for a, b in pares:
+        j[:, a, b] = j[:, b, a] = suavizar(g[a] * g[b])[zona]
+    mayor = np.maximum(np.linalg.eigvalsh(j)[:, 2], 1e-9)
+    d = np.stack(np.gradient(c, 2 * r.voxel))[:, zona].T
+    d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-6)
+    parte = np.clip(np.einsum("ni,nij,nj->n", d, j, d) / mayor, 0, 1)
+    f = np.ones(c.shape, np.float32)
+    f[zona] = CANTO + (1 - CANTO) * parte
+    return f
 
 
 def poner_base(r, campo, diametro, grosor, propia):
@@ -279,6 +330,11 @@ def poner_base(r, campo, diametro, grosor, propia):
     nucleo = (planta < -0.15).astype(np.float32)[:, :, None]
     cerca = por_ejes(nucleo, int(np.ceil(0.4 / r.voxel)), np.maximum)[:, :, 0] > 0
     pilar = np.where(cerca, planta - 0.1, r.banda * r.voxel)
+    centro = np.hypot(r.eje(0)[:, None], r.eje(1)[None, :])
+    necesaria = float(2 * centro[pilar < 0].max()) if (pilar < 0).any() else 0.0
+    if not propia:
+        # Fuera del disco un pilar sería un taco suelto bajo el pie.
+        pilar = np.maximum(pilar, centro - diametro / 2)
     if not propia:
         campo[:, :, z < -grosor / 2] = r.banda * r.voxel
     zona = (z >= -grosor / 2) & (z <= APOYO)
@@ -286,14 +342,14 @@ def poner_base(r, campo, diametro, grosor, propia):
     campo[:, :, zona] = np.minimum(campo[:, :, zona], pilar[:, :, None] + np.maximum(z[zona], 0) * 0.5)
     contacto = float((pilar < 0).sum()) * r.voxel**2
     if propia:
-        return campo, None
+        return campo, None, None
     x, y = r.eje(0)[:, None, None], r.eje(1)[None, :, None]
     lado = np.sqrt(x * x + y * y) - diametro / 2
     alto = np.abs(z + grosor / 2)[None, None, :] - grosor / 2
     disco = np.where(
         (lado > 0) & (alto > 0), np.hypot(np.maximum(lado, 0), np.maximum(alto, 0)), np.maximum(lado, alto)
     )
-    return np.minimum(campo, disco), contacto
+    return np.minimum(campo, disco), contacto, necesaria
 
 
 def principal():
@@ -351,11 +407,11 @@ def principal():
         raise ValueError("El modelo no tiene volumen")
     etapa("Engrosando las partes finas")
     campo, engrosados = engrosar(r, campo, minimo, op.get("estricto", False))
-    contacto = None
+    contacto = necesaria = None
     if base or propia:
         etapa("Uniendo la base")
         base = base or {"diametro": 25, "grosor": 3}
-        campo, contacto = poner_base(r, campo, base["diametro"], base["grosor"], propia)
+        campo, contacto, necesaria = poner_base(r, campo, base["diametro"], base["grosor"], propia)
 
     etapa("Creando el STL")
     v, t = r.malla(campo)
@@ -372,6 +428,7 @@ def principal():
         engrosado=engrosados,
         restosBorrados=restos + int(((vol > 0) & (vol < RESTO)).sum()),
         contacto=contacto,
+        baseNecesaria=necesaria,
         voxel=round(voxel, 3),
         segundos=round(time.time() - inicio, 1),
     )

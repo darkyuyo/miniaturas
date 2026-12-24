@@ -10,6 +10,9 @@ const opciones = defineModel<OpcionesStl>('opciones', { required: true });
 const marcando = defineModel<boolean>('marcando', { required: true });
 const emit = defineEmits<{ creado: [v: Version]; original: [] }>();
 
+// Lo más fino que suele aguantar cada tipo de impresora.
+const GROSORES = { Resina: 0.5, Filamento: 0.8 };
+
 const ahora = ref(Date.now());
 const reloj = setInterval(() => (ahora.value = Date.now()), 1000);
 onBeforeUnmount(() => {
@@ -135,6 +138,12 @@ function ejecutar() {
             Diámetro (mm)
             <input type="number" min="10" max="120" step="any" required :value="opciones.base" @change="cambiar({ base: ($event.target as HTMLInputElement).valueAsNumber || 25 })" />
           </label>
+        </div>
+        <div class="campo">
+          Voy a imprimir en
+          <div class="selector" role="group" aria-label="Tipo de impresora">
+            <button v-for="(g, nombre) in GROSORES" :key="nombre" type="button" :aria-pressed="opciones.grosorMinimo === g" @click="cambiar({ grosorMinimo: g })">{{ nombre }}</button>
+          </div>
         </div>
         <label>
           Grosor mínimo (mm)

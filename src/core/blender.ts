@@ -24,6 +24,8 @@ export interface Informe {
   restosBorrados: number;
   /** mm² de apoyo sobre la base. */
   contacto: number | null;
+  /** Diámetro (mm) con el que la base alcanzaría todos los apoyos. Falta en versiones antiguas. */
+  baseNecesaria?: number | null;
   segundos: number;
 }
 
@@ -77,6 +79,9 @@ export function avisosDe(i: Informe, o: OpcionesStl): string[] {
   }
   if (o.base > 0 && i.contacto !== null && i.contacto < 15) {
     avisos.push(`Apenas toca la base (${mm(i.contacto)} mm²) y puede romperse. Prueba a cambiar la inclinación.`);
+  }
+  if (o.base > 0 && i.baseNecesaria && i.baseNecesaria > o.base + 1) {
+    avisos.push(`Parte de los pies queda fuera de la base. Para que quepan, usa un diámetro de ${Math.ceil(i.baseNecesaria)} mm.`);
   }
   if (i.mallaAbierta) avisos.push('El modelo tenía huecos y los cerré: revisa que no falte nada.');
   return avisos;

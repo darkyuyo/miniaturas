@@ -1,6 +1,6 @@
 {
   "name": "miniaturas",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Convierte imágenes de personajes de D&D en modelos 3D imprimibles",
   "private": true,
   "type": "module",

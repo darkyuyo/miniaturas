@@ -55,8 +55,7 @@ aside header { display: flex; justify-content: space-between; align-items: cente
 .selector legend { position: absolute; clip-path: inset(50%); }
 .selector label { flex: 1; padding: 6px; text-align: center; cursor: pointer; }
 .selector input { position: absolute; opacity: 0; pointer-events: none; }
-.selector button { border: 0; border-radius: 0; background: none; }
-.selector label:has(:checked), .selector [aria-pressed='true'] { background: #5b2bb8; color: #fff; font-weight: 600; }
+.selector button { flex: 1; border: 0; border-radius: 0; background: none; transition: none; }
 .selector label:has(:focus-visible), .selector button:focus-visible { outline: 2px solid var(--acento); outline-offset: -2px; }
 
 .fila { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
@@ -132,3 +131,4 @@ dialog label, .campo { display: grid; gap: 6px; }
 dialog .fila { justify-content: start; }
 dialog footer { display: flex; justify-content: end; gap: 8px; }
 .ruta { padding: 6px 10px; background: var(--fondo); border-radius: 6px; overflow-wrap: anywhere; }
+.selector label:has(:checked), .selector button[aria-pressed='true'] { background: #5b2bb8; color: #fff; font-weight: 600; }

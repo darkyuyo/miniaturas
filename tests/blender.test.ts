@@ -156,6 +156,8 @@ caja("sombrero", (3, 3, 2), (0, 0, ALTURA + 1))
 it('avisa de poco apoyo y de mallas defectuosas', () => {
   const i: Informe = { triangulos: 1, bordesAbiertos: 0, aristasMalas: 0, aristasInvertidas: 0, degenerados: 0, volumen: 1, tamano: [1, 1, 1], piezas: [{ volumen: 1, tamano: [1, 1, 1] }], mallaAbierta: false, restosBorrados: 0, contacto: 30, segundos: 1 };
   expect(avisosDe(i, OPCIONES_STL)).toEqual([]);
+  expect(avisosDe({ ...i, baseNecesaria: 34.7 }, OPCIONES_STL)).toEqual([expect.stringMatching(/fuera de la base.*35 mm/)]);
+  expect(avisosDe({ ...i, baseNecesaria: 24.9 }, OPCIONES_STL)).toEqual([]);
   expect(avisosDe({ ...i, contacto: 9 }, OPCIONES_STL)).toEqual([expect.stringMatching(/Apenas toca la base \(9,0 mm²\)/)]);
   expect(avisosDe({ ...i, bordesAbiertos: 2 }, OPCIONES_STL)[0]).toMatch(/defectos/);
 });
