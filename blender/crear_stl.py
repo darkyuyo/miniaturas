@@ -33,6 +33,71 @@ def etapa(texto):
     emitir(etapa=texto)
 
 
+class ErrorScript(Exception):
+    """El cambio aprobado por el usuario falló al ejecutarse."""
+
+
+def malla_de(o):
+    """Vértices y triángulos de un objeto en coordenadas del mundo, con sus modificadores."""
+    evaluado = o.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    m = evaluado.to_mesh()
+    m.calc_loop_triangles()
+    v = np.empty(len(m.vertices) * 3, np.float32)
+    m.vertices.foreach_get("co", v)
+    t = np.empty(len(m.loop_triangles) * 3, np.int32)
+    m.loop_triangles.foreach_get("vertices", t)
+    mundo = np.array(o.matrix_world)
+    v = v.reshape(-1, 3) @ mundo[:3, :3].T + mundo[:3, 3]
+    t = t.reshape(-1, 3)
+    if np.linalg.det(mundo[:3, :3]) < 0:
+        t = t[:, ::-1]
+    evaluado.to_mesh_clear()
+    return v, t
+
+
+def aplicar_cambio(ruta, v, t, altura, base):
+    """Ejecuta el script aprobado y devuelve las mallas que deja y si trae su propia base."""
+    import math
+    import random
+    import traceback
+
+    import bmesh
+    import mathutils
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    m = bpy.data.meshes.new("personaje")
+    m.vertices.add(len(v))
+    m.vertices.foreach_set("co", v.astype(np.float32).ravel())
+    m.loops.add(len(t) * 3)
+    m.loops.foreach_set("vertex_index", t.astype(np.int32).ravel())
+    m.polygons.add(len(t))
+    m.polygons.foreach_set("loop_start", np.arange(0, len(t) * 3, 3, dtype=np.int32))
+    m.update(calc_edges=True)
+    personaje = bpy.data.objects.new("personaje", m)
+    bpy.context.scene.collection.objects.link(personaje)
+    bpy.context.view_layer.objects.active = personaje
+    entorno = {
+        "__name__": "cambio", "bpy": bpy, "bmesh": bmesh, "math": math, "random": random, "np": np, "numpy": np,
+        "mathutils": mathutils, "personaje": personaje, "ALTURA": altura, "BASE": base, "GROSOR_BASE": 3, "base_propia": False,
+    }  # fmt: skip
+    with open(ruta, encoding="utf8") as f:
+        texto = f.read()
+    try:
+        exec(compile(texto, "cambio.py", "exec"), entorno)
+        bpy.context.view_layer.update()
+    except Exception as e:
+        raise ErrorScript(traceback.format_exc()) from e
+    mallas = [malla_de(o) for o in bpy.context.scene.objects if o.type == "MESH" and not o.hide_render]
+    mallas = [(a, b) for a, b in mallas if len(b)]
+    if not mallas:
+        raise ErrorScript("El script no dejó ninguna malla en la escena")
+    if not all(np.isfinite(a).all() for a, _ in mallas):
+        raise ErrorScript("El script dejó coordenadas no válidas")
+    if np.ptp(np.concatenate([a for a, _ in mallas]), axis=0).max() > 400:
+        raise ErrorScript("El resultado mide más de 400 mm")
+    return mallas, bool(entorno.get("base_propia"))
+
+
 def cargar_glb(ruta):
     # La escena inicial de Blender trae un cubo: hay que vaciarla.
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -65,6 +130,17 @@ class Rejilla:
         self.origen = np.floor(np.asarray(minimo) / voxel).astype(int)
         self.forma = tuple(np.ceil(np.asarray(maximo) / voxel).astype(int) - self.origen + 1)
         self.transf = vdb.createLinearTransform(voxelSize=voxel)
+
+    def recorte(self, v):
+        """Rejilla alineada con esta que solo abarca una pieza, y su sitio dentro de esta."""
+        margen = (self.banda + 2) * self.voxel
+        fin = self.origen + self.forma
+        a = np.clip(np.floor((v.min(0) - margen) / self.voxel).astype(int), self.origen, fin - 1)
+        b = np.clip(np.ceil((v.max(0) + margen) / self.voxel).astype(int) + 1, a + 1, fin)
+        parte = Rejilla.__new__(Rejilla)
+        parte.voxel, parte.banda, parte.transf = self.voxel, self.banda, self.transf
+        parte.origen, parte.forma = a, tuple(int(n) for n in b - a)
+        return parte, tuple(slice(int(i), int(j)) for i, j in zip(a - self.origen, b - self.origen))
 
     def campo(self, v, t, banda=None):
         g = vdb.FloatGrid.createLevelSetFromPolygons(
@@ -115,6 +191,23 @@ def bordes_abiertos(v, t):
     return bool((np.unique(a[:, 0] * len(v) + a[:, 1], return_counts=True)[1] == 1).any())
 
 
+def unir(r, mallas):
+    """Une varias mallas que se atraviesan en un solo campo de distancias."""
+    campo, abierta = cerrar(r, *mallas[0])
+    if len(mallas) == 1:
+        return campo, abierta
+    for v, t in mallas[1:]:
+        parte, hueco = r.recorte(v)
+        otro, a = cerrar(parte, v, t)
+        np.minimum(campo[hueco], otro, out=campo[hueco])
+        abierta = abierta or a
+    if not (campo < 0).any():
+        return campo, abierta
+    # Las distancias por dentro de la unión ya no son exactas: se vuelven a medir.
+    v, t = r.malla(campo)
+    return r.campo(v, sin_huecos(v, t)), abierta
+
+
 def cerrar(r, v, t):
     """Campo macizo del modelo. Si la malla tiene huecos que la vacían, los sella."""
     campo, sellado = r.campo(v, t), False
@@ -126,6 +219,9 @@ def cerrar(r, v, t):
             # Si los huecos no cambian el volumen, se conserva la malla original, con más detalle.
             if (otro < 0).sum() > 1.1 * (campo < 0).sum():
                 campo, sellado = otro, True
+    # Una lámina más fina que un vóxel no tiene interior y saldría agujereada: se le da un mínimo.
+    hondo = por_ejes(np.maximum(-campo, 0), 1, np.maximum)
+    campo = np.where(hondo < 0.6 * r.voxel, np.minimum(campo, np.abs(campo) - 0.75 * r.voxel), campo)
     vc, tc = r.malla(campo)
     macizo = sin_huecos(vc, tc)
     return (r.campo(vc, macizo) if len(macizo) < len(tc) else campo), sellado
@@ -158,9 +254,6 @@ def engrosar(r, campo, minimo, estricto):
         np.clip(exigencia, 0, 1, out=exigencia)
     else:
         exigencia = np.ones(r.forma, np.float32)
-    # Una lámina más fina que un vóxel no tiene interior y saldría agujereada: se le da un mínimo.
-    hondo = por_ejes(np.maximum(-campo, 0), 1, np.maximum)
-    campo = np.where(hondo < 0.6 * r.voxel, np.minimum(campo, np.abs(campo) - 0.6 * r.voxel), campo)
     dentro = campo < 0.6 * r.voxel
     if not (dentro & (exigencia > 0)).any():
         return campo, False
@@ -177,7 +270,7 @@ def engrosar(r, campo, minimo, estricto):
     return campo - np.minimum(empuje * 1.1, radio), True
 
 
-def poner_base(r, campo, diametro, grosor):
+def poner_base(r, campo, diametro, grosor, propia):
     z = r.eje(2)
     suelo = int(np.searchsorted(z, 0))
     tope = int(np.searchsorted(z, APOYO))
@@ -186,11 +279,14 @@ def poner_base(r, campo, diametro, grosor):
     nucleo = (planta < -0.15).astype(np.float32)[:, :, None]
     cerca = por_ejes(nucleo, int(np.ceil(0.4 / r.voxel)), np.maximum)[:, :, 0] > 0
     pilar = np.where(cerca, planta - 0.1, r.banda * r.voxel)
-    campo[:, :, z < -grosor / 2] = r.banda * r.voxel
+    if not propia:
+        campo[:, :, z < -grosor / 2] = r.banda * r.voxel
     zona = (z >= -grosor / 2) & (z <= APOYO)
     # Al subir se estrecha, para que el pilar no asome por fuera del pie.
     campo[:, :, zona] = np.minimum(campo[:, :, zona], pilar[:, :, None] + np.maximum(z[zona], 0) * 0.5)
     contacto = float((pilar < 0).sum()) * r.voxel**2
+    if propia:
+        return campo, None
     x, y = r.eje(0)[:, None, None], r.eje(1)[None, :, None]
     lado = np.sqrt(x * x + y * y) - diametro / 2
     alto = np.abs(z + grosor / 2)[None, None, :] - grosor / 2
@@ -222,6 +318,21 @@ def principal():
     v -= [centro[0], centro[1], 0]
 
     v, t, restos = sin_restos(v, t)
+    mallas, propia = [(v, t)], False
+    if op.get("cambio"):
+        etapa("Aplicando el cambio")
+        usados, inv = np.unique(t, return_inverse=True)
+        mallas, propia = aplicar_cambio(op["cambio"], v[usados], inv.reshape(-1, 3), op["altura"], base["diametro"] if base else 0)
+        v = np.concatenate([a for a, _ in mallas])
+        if len(mallas) > 25:
+            # Medir cada pieza por separado es lento: las más pequeñas van juntas.
+            mallas.sort(key=lambda m: -np.ptp(m[0], axis=0).max())
+            resto, n = mallas[24:], 0
+            juntos = []
+            for a, b in resto:
+                juntos.append(b + n)
+                n += len(a)
+            mallas = mallas[:24] + [(np.concatenate([a for a, _ in resto]), np.concatenate(juntos))]
 
     # Las figuras grandes usan vóxeles mayores para no agotar la memoria.
     voxel = max(voxel, float(np.prod(np.ptp(v, axis=0) + 4) / MAX_VOXELES) ** (1 / 3))
@@ -235,15 +346,16 @@ def principal():
     r = Rejilla(lo, hi, voxel, banda)
 
     etapa("Cerrando la malla")
-    campo, abierta = cerrar(r, v, t)
+    campo, abierta = unir(r, mallas)
     if not (campo < 0).any():
         raise ValueError("El modelo no tiene volumen")
     etapa("Engrosando las partes finas")
     campo, engrosados = engrosar(r, campo, minimo, op.get("estricto", False))
     contacto = None
-    if base:
+    if base or propia:
         etapa("Uniendo la base")
-        campo, contacto = poner_base(r, campo, base["diametro"], base["grosor"])
+        base = base or {"diametro": 25, "grosor": 3}
+        campo, contacto = poner_base(r, campo, base["diametro"], base["grosor"], propia)
 
     etapa("Creando el STL")
     v, t = r.malla(campo)
@@ -268,6 +380,9 @@ def principal():
 
 try:
     principal()
+except ErrorScript as error:
+    emitir(error="script", detalle=str(error))
+    sys.exit(2)
 except (ValueError, MemoryError) as error:
     emitir(error="memoria" if isinstance(error, MemoryError) else str(error))
     sys.exit(2)

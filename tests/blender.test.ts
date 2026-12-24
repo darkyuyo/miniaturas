@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { avisosDe, buscarBlender, crearStl, esImprimible, listarVersiones, OPCIONES_STL, validarOpciones, type Informe, type OpcionesStl } from '../src/core/blender.ts';
+import { avisosDe, buscarBlender, crearStl, esImprimible, leerCambio, listarVersiones, OPCIONES_STL, validarOpciones, type Informe, type OpcionesStl } from '../src/core/blender.ts';
 
 type V3 = [number, number, number];
 /** Caja con las 12 caras hacia fuera; "sinTapa" deja abierta la cara superior. */
@@ -53,8 +53,8 @@ async function personaje(nombre: string, datos: Buffer) {
   await writeFile(join(raiz, nombre, 'original.glb'), datos);
   await writeFile(join(raiz, nombre, 'personaje.json'), JSON.stringify({ creado: '2026-01-01T00:00:00Z', modelo: 'pixal3d', imagen: 'imagen.png', original: { archivo: 'original.glb', bytes: datos.length }, segundos: 1 }));
 }
-const crear = (carpeta: string, opciones: Partial<OpcionesStl> = {}, senal?: AbortSignal, voxel = 0.2) =>
-  crearStl({ raiz, carpeta, blender: blender!, script: resolve('blender/crear_stl.py'), voxel, opciones: { ...OPCIONES_STL, ...opciones }, ...(senal ? { senal } : {}) });
+const crear = (carpeta: string, opciones: Partial<OpcionesStl> = {}, senal?: AbortSignal, voxel = 0.2, script?: string) =>
+  crearStl({ raiz, carpeta, blender: blender!, script: resolve('blender/crear_stl.py'), voxel, opciones: { ...OPCIONES_STL, ...opciones }, ...(senal ? { senal } : {}), ...(script ? { cambio: { peticion: 'p', resumen: 'r', script } } : {}) });
 
 // En glTF la altura es Y.
 const cuerpo = caja([-0.2, 0, -0.2], [0.4, 1, 0.4]);
@@ -110,6 +110,39 @@ describe.skipIf(!blender).concurrent('Blender real', { timeout: 90_000 }, () => 
     await personaje('Cancelado', glb(cuerpo));
     await expect(crear('Cancelado', { altura: 150, base: 120 }, control.signal)).rejects.toMatchObject({ codigo: 'CANCELADO' });
     for (const p of ['Vacío', 'Cancelado']) expect(await readdir(join(raiz, p, 'versiones'))).toEqual([]);
+  });
+
+  it('aplica un cambio aprobado, con base propia, y lo guarda', async () => {
+    await personaje('Cambio', glb(cuerpo));
+    const script = `base_propia = True
+def caja(nombre, medio, centro):
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=2)
+    for v in bm.verts:
+        v.co = mathutils.Vector([v.co[i] * medio[i] + centro[i] for i in range(3)])
+    m = bpy.data.meshes.new(nombre)
+    bm.to_mesh(m)
+    o = bpy.data.objects.new(nombre, m)
+    bpy.context.scene.collection.objects.link(o)
+caja("base", (15, 10, 1.75), (0, 0, -1.25))
+caja("sombrero", (3, 3, 2), (0, 0, ALTURA + 1))
+`;
+    const v = await crear('Cambio', {}, undefined, 0.2, script);
+    expect(esImprimible(v.informe)).toBe(true);
+    expect(v.informe.piezas).toHaveLength(1);
+    [30, 20, 38].forEach((n, i) => expect(Math.abs(v.informe.tamano[i]! - n)).toBeLessThan(0.5));
+    // Cuerpo + base + sombrero, menos lo que se solapa.
+    const esperado = 12.8 * 12.8 * 32 + 30 * 20 * 3.5 + 6 * 6 * 4 - 12.8 * 12.8 * 0.5 - 6 * 6 * 1;
+    expect(Math.abs(v.informe.volumen / esperado - 1)).toBeLessThan(0.03);
+    expect((await listarVersiones(raiz, 'Cambio'))[0]!.cambio).toEqual({ peticion: 'p', resumen: 'r' });
+    expect(await leerCambio(raiz, 'Cambio', 'v001')).toBe(script);
+  });
+
+  it('si el cambio falla lo explica y no crea la versión', async () => {
+    await personaje('Falla', glb(cuerpo));
+    await expect(crear('Falla', {}, undefined, 0.2, 'x = 1\nno_existe()\n')).rejects.toMatchObject({ codigo: 'SCRIPT_FALLO', detalle: expect.stringMatching(/line 2[\s\S]*no_existe/) });
+    await expect(crear('Falla', {}, undefined, 0.2, 'bpy.data.objects.remove(personaje)')).rejects.toMatchObject({ codigo: 'SCRIPT_FALLO' });
+    expect(await readdir(join(raiz, 'Falla', 'versiones'))).toEqual([]);
   });
 
   it('deja macizo un modelo hueco con un agujero pequeño', async () => {

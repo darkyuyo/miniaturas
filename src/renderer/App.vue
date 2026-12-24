@@ -166,7 +166,7 @@ onMounted(async () => {
           Ver
           <select v-model="nombreVersion">
             <option :value="undefined">Original</option>
-            <option v-for="v in versiones" :key="v.nombre" :value="v.nombre">STL {{ v.nombre }} · {{ v.opciones.altura }} mm</option>
+            <option v-for="v in versiones" :key="v.nombre" :value="v.nombre">STL {{ v.nombre }} · {{ v.opciones.altura }} mm{{ v.cambio ? ' · con cambio' : '' }}</option>
           </select>
         </label>
         <button @click="pedir('personajes:abrir', elegido, nombreVersion)">Abrir carpeta</button>

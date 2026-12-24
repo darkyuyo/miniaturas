@@ -32,6 +32,13 @@ export interface Version {
   creado: string;
   opciones: OpcionesStl;
   informe: Informe;
+  /** Cambio por texto aplicado. El script se guarda al lado, en cambio.py. */
+  cambio?: Cambio;
+}
+
+export interface Cambio {
+  peticion: string;
+  resumen: string;
 }
 
 export function validarOpciones(o: unknown): OpcionesStl {
@@ -102,13 +109,23 @@ export async function listarVersiones(raiz: string, carpeta: string): Promise<Ve
       try {
         const d = JSON.parse(await readFile(join(base, nombre, 'version.json'), 'utf8'));
         if (!Array.isArray(d.informe?.piezas) || typeof d.creado !== 'string') return undefined;
-        return { nombre, creado: d.creado, opciones: validarOpciones(d.opciones), informe: d.informe };
+        const cambio = typeof d.cambio?.peticion === 'string' ? { cambio: { peticion: d.cambio.peticion, resumen: String(d.cambio.resumen) } } : {};
+        return { nombre, creado: d.creado, opciones: validarOpciones(d.opciones), informe: d.informe, ...cambio };
       } catch {
         return undefined;
       }
     }),
   );
   return lista.filter((v) => v !== undefined).sort((a, b) => Number(b.nombre.slice(1)) - Number(a.nombre.slice(1)));
+}
+
+export async function leerCambio(raiz: string, carpeta: string, version: string): Promise<string> {
+  const ruta = join(dirname(await rutaDe(raiz, carpeta, 'stl', version)), 'cambio.py');
+  try {
+    return await readFile(ruta, 'utf8');
+  } catch (e) {
+    throw new ErrorApp('PERSONAJE_INVALIDO', `No puedo leer el script de ${version}.`, String(e));
+  }
 }
 
 async function nuevaCarpeta(base: string): Promise<string> {
@@ -129,6 +146,7 @@ interface Mensaje {
   etapa?: string;
   informe?: Informe;
   error?: string;
+  detalle?: string;
 }
 
 function ejecutar(blender: string, script: string, opciones: string, alAvanzar: (etapa: string) => void, senal?: AbortSignal): Promise<Informe> {
@@ -140,6 +158,7 @@ function ejecutar(blender: string, script: string, opciones: string, alAvanzar: 
     });
     let informe: Informe | undefined;
     let error: string | undefined;
+    let detalle: string | undefined;
     const ultimas: string[] = [];
     const leer = (linea: string) => {
       if (!linea.startsWith('@@')) {
@@ -151,6 +170,7 @@ function ejecutar(blender: string, script: string, opciones: string, alAvanzar: 
       if (m.etapa) alAvanzar(m.etapa);
       informe = m.informe ?? informe;
       error = m.error ?? error;
+      detalle = m.detalle ?? detalle;
     };
     createInterface({ input: p.stdout }).on('line', leer);
     createInterface({ input: p.stderr }).on('line', leer);
@@ -164,6 +184,7 @@ function ejecutar(blender: string, script: string, opciones: string, alAvanzar: 
       if (senal?.aborted) mal(new ErrorApp('CANCELADO', 'Creación del STL cancelada.'));
       else if (codigo === 0 && informe) ok(informe);
       else if (error === 'memoria') mal(new ErrorApp('SIN_RAM', 'No hay memoria suficiente para crear el STL. Cierra otros programas o reduce la altura.'));
+      else if (error === 'script') mal(new ErrorApp('SCRIPT_FALLO', 'El cambio falló al ejecutarse. El original sigue intacto.', detalle));
       else if (error) mal(new ErrorApp('BLENDER_FALLO', `${error}.`));
       else mal(new ErrorApp('BLENDER_FALLO', 'Blender falló al crear el STL.', [fallo && String(fallo), ...ultimas].filter(Boolean).join('\n') || `Código ${codigo}`));
     });
@@ -175,6 +196,8 @@ export async function crearStl(op: {
   raiz: string;
   carpeta: string;
   opciones: OpcionesStl;
+  /** Script ya aprobado por el usuario. */
+  cambio?: Cambio & { script: string };
   blender: string;
   script: string;
   alAvanzar?: (etapa: string) => void;
@@ -191,6 +214,8 @@ export async function crearStl(op: {
   try {
     const { base: diametro, ...resto } = opciones;
     const archivo = join(dir, 'opciones.json');
+    const cambio = join(dir, 'cambio.py');
+    if (op.cambio) await writeFile(cambio, op.cambio.script);
     await writeFile(
       archivo,
       JSON.stringify({
@@ -198,11 +223,12 @@ export async function crearStl(op: {
         entrada,
         salida: join(dir, 'miniatura.stl'),
         voxel: op.voxel ?? VOXEL,
+        ...(op.cambio ? { cambio } : {}),
         ...(diametro ? { base: { diametro, grosor: GROSOR_BASE } } : {}),
       }),
     );
     const informe = await ejecutar(op.blender, op.script, archivo, op.alAvanzar ?? (() => {}), op.senal);
-    const version: Version = { nombre, creado: new Date().toISOString(), opciones, informe };
+    const version: Version = { nombre, creado: new Date().toISOString(), opciones, informe, ...(op.cambio ? { cambio: { peticion: op.cambio.peticion, resumen: op.cambio.resumen } } : {}) };
     await writeFile(join(dir, 'version.json'), JSON.stringify({ esquema: 1, ...version }, null, 2) + '\n');
     await rm(archivo);
     return version;

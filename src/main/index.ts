@@ -1,15 +1,18 @@
+import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } from 'electron';
-import { avisosDe, buscarBlender, crearStl, esImprimible, listarVersiones } from '../core/blender.ts';
+import { avisosDe, buscarBlender, crearStl, esImprimible, leerCambio, listarVersiones, validarOpciones } from '../core/blender.ts';
+import { buscarClaude, pedirCambio, type Peticion } from '../core/claude.ts';
 import { Cola } from '../core/cola.ts';
 import { detectarComfy } from '../core/comfy.ts';
 import { carpetaPorDefecto, guardarConfig, leerConfig, type Config } from '../core/config.ts';
 import { ErrorApp } from '../core/errores.ts';
 import { generar } from '../core/generar.ts';
 import { exportar, listarPersonajes, rutaDe } from '../core/historial.ts';
+import { revisarScript } from '../core/revision.ts';
 import type { Modelo } from '../core/workflow.ts';
-import type { Ajustes, Canales, EstadoStl, Respuesta } from '../preload/api.ts';
+import type { Ajustes, Canales, EstadoStl, PropuestaVista, Respuesta } from '../preload/api.ts';
 
 const aqui = fileURLToPath(new URL('.', import.meta.url));
 const paginaLocal = pathToFileURL(join(aqui, '../renderer/index.html')).href;
@@ -32,7 +35,7 @@ const cola = new Cola(
     return generar({
       imagen,
       modelo,
-      rutaWorkflow: join(app.getAppPath(), 'workflows', 'imagen-a-3d.json'),
+      rutaWorkflow: recurso('workflows', 'imagen-a-3d.json'),
       carpetaPersonajes: await raiz(config),
       comfy,
       alAvanzar,
@@ -48,6 +51,24 @@ const cola = new Cola(
   },
 );
 
+/** Archivos que la app lleva consigo. Blender no puede leer dentro del paquete, así que van sueltos. */
+const recurso = (...partes: string[]) => join(app.isPackaged ? process.resourcesPath : app.getAppPath(), ...partes);
+
+const propuestas = new Map<string, { carpeta: string; peticion: string; resumen: string; script: string }>();
+let peticion: AbortController | undefined;
+
+function guardarPropuesta(p: { carpeta: string; peticion: string; resumen: string; script: string }): PropuestaVista {
+  const id = randomUUID();
+  propuestas.set(id, p);
+  return { id, peticion: p.peticion, resumen: p.resumen, script: p.script, sospechas: revisarScript(p.script) };
+}
+
+const buscarPropuesta = (id: string, carpeta: string) => {
+  const p = propuestas.get(id);
+  if (!p || p.carpeta !== carpeta) throw new ErrorApp('CONFIG_INVALIDA', 'Ese cambio ya no está disponible. Vuelve a pedirlo.');
+  return p;
+};
+
 let stl: (EstadoStl & { control: AbortController; fin: Promise<unknown> }) | undefined;
 
 const estadoStl = (): EstadoStl | undefined => stl && { carpeta: stl.carpeta, etapa: stl.etapa, inicio: stl.inicio };
@@ -56,7 +77,9 @@ function avisarStl(): void {
   if (ventana && !ventana.isDestroyed()) ventana.webContents.send('stl:cambio', estadoStl());
 }
 
-const crear: Canales['stl:crear'] extends (...a: infer A) => infer R ? (...a: A) => Promise<R> : never = async (carpeta, opciones) => {
+const crear: Canales['stl:crear'] extends (...a: infer A) => infer R ? (...a: A) => Promise<R> : never = async (carpeta, opciones, idPropuesta) => {
+  // Se ejecuta el texto guardado aquí, el mismo que se mostró.
+  const cambio = idPropuesta === undefined ? undefined : buscarPropuesta(idPropuesta, carpeta);
   if (stl) throw new ErrorApp('BLENDER_FALLO', 'Ya se está creando un STL. Espera a que termine o cancélalo.');
   const control = new AbortController();
   const tarea = (async () => {
@@ -65,8 +88,9 @@ const crear: Canales['stl:crear'] extends (...a: infer A) => infer R ? (...a: A)
       raiz: await raiz(config),
       carpeta,
       opciones,
+      ...(cambio ? { cambio } : {}),
       blender: await buscarBlender(config.rutaBlender),
-      script: join(app.getAppPath(), 'blender', 'crear_stl.py'),
+      script: recurso('blender', 'crear_stl.py'),
       senal: control.signal,
       alAvanzar: (etapa) => {
         if (!stl || control.signal.aborted) return;
@@ -143,6 +167,32 @@ const acciones: { [C in keyof Canales]: (...a: Parameters<Canales[C]>) => Return
     stl.control.abort();
     avisarStl();
   },
+  'cambio:proponer': async (carpeta, opciones, texto, desde) => {
+    if (peticion) throw new ErrorApp('CLAUDE_FALLO', 'Ya hay una petición en curso. Espera o cancélala.');
+    if (typeof texto !== 'string') throw new ErrorApp('CONFIG_INVALIDA', 'Describe el cambio.');
+    const control = (peticion = new AbortController());
+    try {
+      const base = await raiz();
+      const p: Peticion = { raiz: base, carpeta, texto, opciones: validarOpciones(opciones) };
+      if (desde && 'version' in desde) p.previo = { script: await leerCambio(base, carpeta, desde.version) };
+      else if (desde) p.previo = { script: buscarPropuesta(desde.propuesta, carpeta).script, error: String(desde.error) };
+      const r = await pedirCambio(p, await buscarClaude(), control.signal);
+      if (r.tipo === 'imposible') return { imposible: r.resumen };
+      return guardarPropuesta({ carpeta, peticion: texto.trim(), resumen: r.resumen, script: r.script });
+    } catch (e) {
+      if (e instanceof ErrorApp && e.codigo === 'CANCELADO') return undefined;
+      throw e;
+    } finally {
+      peticion = undefined;
+    }
+  },
+  'cambio:reusar': async (carpeta, version) => {
+    const base = await raiz();
+    const v = (await listarVersiones(base, carpeta)).find((x) => x.nombre === version);
+    if (!v?.cambio) throw new ErrorApp('PERSONAJE_INVALIDO', 'Esa versión no tiene ningún cambio guardado.');
+    return guardarPropuesta({ carpeta, ...v.cambio, script: await leerCambio(base, carpeta, version) });
+  },
+  'cambio:cancelar': () => peticion?.abort(),
   'ajustes:leer': ajustes,
   'ajustes:guardar': async (config) => {
     await guardarConfig(config);
@@ -167,7 +217,7 @@ for (const [canal, accion] of Object.entries(acciones)) {
     try {
       return { ok: true, valor: await (accion as (...a: unknown[]) => unknown)(...args) };
     } catch (err) {
-      if (err instanceof ErrorApp) return { ok: false, error: { mensaje: err.message, ...(err.detalle === undefined ? {} : { detalle: err.detalle }) } };
+      if (err instanceof ErrorApp) return { ok: false, error: { codigo: err.codigo, mensaje: err.message, ...(err.detalle === undefined ? {} : { detalle: err.detalle }) } };
       return { ok: false, error: { mensaje: 'Error inesperado.', detalle: String(err) } };
     }
   });
@@ -235,6 +285,7 @@ else {
     ventana?.focus();
   });
   app.on('window-all-closed', () => app.quit());
+  app.on('before-quit', () => peticion?.abort());
   void app.whenReady().then(() => {
     protocol.handle('mini', servir);
     crearVentana();

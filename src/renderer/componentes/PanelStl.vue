@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue';
 import type { OpcionesStl, Version } from '../../core/blender.ts';
-import type { EstadoStl, VersionVista } from '../../preload/api.ts';
-import { pedir, tiempo } from '../api.ts';
+import type { EstadoStl, PropuestaVista, VersionVista } from '../../preload/api.ts';
+import { fallo, pedir, tiempo } from '../api.ts';
+import DialogoCambio from './DialogoCambio.vue';
 
 const props = defineProps<{ carpeta: string; version: VersionVista | undefined; trabajo: EstadoStl | undefined }>();
 const opciones = defineModel<OpcionesStl>('opciones', { required: true });
@@ -11,7 +12,16 @@ const emit = defineEmits<{ creado: [v: Version]; original: [] }>();
 
 const ahora = ref(Date.now());
 const reloj = setInterval(() => (ahora.value = Date.now()), 1000);
-onBeforeUnmount(() => clearInterval(reloj));
+onBeforeUnmount(() => {
+  clearInterval(reloj);
+  if (pidiendo.value) void pedir('cambio:cancelar');
+});
+
+const texto = ref('');
+const pidiendo = ref<number>();
+const imposible = ref('');
+const propuesta = ref<PropuestaVista>();
+const fallido = ref<{ propuesta: PropuestaVista; error: string }>();
 
 const conBase = computed({
   get: () => opciones.value.base > 0,
@@ -32,10 +42,38 @@ function quitarMarca() {
   const { cabeza: _c, ...resto } = opciones.value;
   opciones.value = resto;
 }
-async function crear() {
+async function crear(p?: PropuestaVista) {
   marcando.value = false;
-  const v = await pedir('stl:crear', props.carpeta, { ...opciones.value });
-  if (v) emit('creado', v);
+  fallido.value = undefined;
+  const r = await window.api.pedir('stl:crear', props.carpeta, { ...opciones.value }, p?.id);
+  if (r.ok) {
+    if (r.valor) emit('creado', r.valor);
+  } else if (p && r.error.codigo === 'SCRIPT_FALLO') fallido.value = { propuesta: p, error: r.error.detalle ?? '' };
+  else fallo.value = r.error;
+}
+
+async function proponer(peticion: string, desde?: { version: string } | { propuesta: string; error: string }) {
+  imposible.value = '';
+  fallido.value = undefined;
+  pidiendo.value = Date.now();
+  const r = await pedir('cambio:proponer', props.carpeta, { ...opciones.value }, peticion, desde);
+  pidiendo.value = undefined;
+  if (!r) return;
+  if ('imposible' in r) imposible.value = r.imposible;
+  else propuesta.value = r;
+}
+
+async function reusar(version: string) {
+  const p = await pedir('cambio:reusar', props.carpeta, version);
+  if (!p) return;
+  emit('original');
+  propuesta.value = p;
+}
+
+function ejecutar() {
+  const p = propuesta.value!;
+  propuesta.value = undefined;
+  void crear(p);
 }
 </script>
 
@@ -63,10 +101,15 @@ async function crear() {
         <dt>Triángulos</dt>
         <dd>{{ num(version.informe.triangulos, 0) }}</dd>
       </dl>
+      <div v-if="version.cambio" class="campo">
+        <strong>Cambio aplicado</strong>
+        <p>{{ version.cambio.resumen }}</p>
+        <button @click="reusar(version.nombre)">Ver el script y repetirlo</button>
+      </div>
       <button @click="$emit('original')">Cambiar y crear otra</button>
     </template>
 
-    <form v-else @submit.prevent="crear">
+    <form v-else @submit.prevent="crear()">
       <h2 id="titulo-stl">Crear STL</h2>
       <fieldset :disabled="mio">
         <label>
@@ -107,5 +150,23 @@ async function crear() {
       </div>
       <button v-else class="principal" :disabled="!!trabajo">{{ trabajo ? 'Hay otro STL en curso' : 'Crear STL' }}</button>
     </form>
+    <div class="campo cambio-texto">
+      <h2>{{ version?.cambio ? 'Seguir cambiándola' : 'Cambiar con texto' }}</h2>
+      <textarea v-model="texto" rows="3" maxlength="2000" aria-label="Describe el cambio" placeholder="Por ejemplo: base de piedra agrietada" :disabled="!!pidiendo || mio" />
+      <small>Envía tu texto y la imagen a Claude, con tu cuenta. Verás el script antes de ejecutarlo. No cambia la cara ni la pose.</small>
+      <div v-if="pidiendo" class="campo" role="status">
+        <div class="fila menor"><span>Claude está preparando el cambio</span><span class="reloj">{{ tiempo(Math.max(0, ahora - pidiendo) / 1000) }}</span></div>
+        <progress aria-label="Esperando a Claude" />
+        <button @click="pedir('cambio:cancelar')">Cancelar</button>
+      </div>
+      <button v-else :disabled="!texto.trim() || !!trabajo" @click="proponer(texto, version?.cambio && { version: version.nombre })">Pedir a Claude</button>
+      <p v-if="imposible" class="avisos" role="status">{{ imposible }}</p>
+      <div v-if="fallido" class="campo error" role="alert">
+        <p>El cambio falló al ejecutarse. No se creó ninguna versión y el original sigue intacto.</p>
+        <details><summary>Detalle técnico</summary><pre>{{ fallido.error }}</pre></details>
+        <button @click="proponer(fallido.propuesta.peticion, { propuesta: fallido.propuesta.id, error: fallido.error })">Pedir a Claude que lo corrija</button>
+      </div>
+    </div>
+    <DialogoCambio v-if="propuesta" :key="propuesta.id" :propuesta="propuesta" @cerrar="propuesta = undefined" @ejecutar="ejecutar" />
   </section>
 </template>

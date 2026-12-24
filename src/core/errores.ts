@@ -12,6 +12,9 @@ export type CodigoError =
   | 'EXPORTAR_FALLO'
   | 'BLENDER_FALTA'
   | 'BLENDER_FALLO'
+  | 'CLAUDE_FALTA'
+  | 'CLAUDE_FALLO'
+  | 'SCRIPT_FALLO'
   | 'CANCELADO';
 
 /** Error previsto, con un mensaje en español listo para mostrar. */

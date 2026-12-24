@@ -1,4 +1,5 @@
 import type { OpcionesStl, Version } from '../core/blender.ts';
+import type { Sospecha } from '../core/revision.ts';
 import type { EstadoCola } from '../core/cola.ts';
 import type { InfoComfy } from '../core/comfy.ts';
 import type { Config } from '../core/config.ts';
@@ -6,6 +7,7 @@ import type { Personaje } from '../core/historial.ts';
 import type { Modelo } from '../core/workflow.ts';
 
 export interface FalloApi {
+  codigo?: string;
   mensaje: string;
   detalle?: string;
 }
@@ -22,6 +24,15 @@ export interface Ajustes {
 export interface VersionVista extends Version {
   avisos: string[];
   imprimible: boolean;
+}
+
+/** Script pendiente de aprobar. Se ejecuta por su id: la interfaz no puede enviar código. */
+export interface PropuestaVista {
+  id: string;
+  peticion: string;
+  resumen: string;
+  script: string;
+  sospechas: Sospecha[];
 }
 
 export interface EstadoStl {
@@ -44,8 +55,12 @@ export interface Canales {
   'stl:versiones': (carpeta: string) => VersionVista[];
   'stl:estado': () => EstadoStl | undefined;
   /** Devuelve undefined si se canceló. */
-  'stl:crear': (carpeta: string, opciones: OpcionesStl) => Version | undefined;
+  'stl:crear': (carpeta: string, opciones: OpcionesStl, propuesta?: string) => Version | undefined;
   'stl:cancelar': () => void;
+  /** Pide un script a Claude. Devuelve undefined si se canceló. */
+  'cambio:proponer': (carpeta: string, opciones: OpcionesStl, texto: string, desde?: { version: string } | { propuesta: string; error: string }) => PropuestaVista | { imposible: string } | undefined;
+  'cambio:reusar': (carpeta: string, version: string) => PropuestaVista;
+  'cambio:cancelar': () => void;
   'ajustes:leer': () => Ajustes;
   'ajustes:guardar': (config: Config) => Ajustes;
   'ajustes:elegirCarpeta': () => string | undefined;
