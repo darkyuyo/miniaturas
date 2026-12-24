@@ -8,6 +8,7 @@ import type { Personaje } from '../core/historial.ts';
 import type { Modelo } from '../core/workflow.ts';
 import type { Ajustes, EstadoStl, VersionVista } from '../preload/api.ts';
 import { fallo, NOMBRE_MODELO, pedir, tiempo, urlDe } from './api.ts';
+import icono from '../../recursos/icono.svg';
 import DialogoAjustes from './componentes/DialogoAjustes.vue';
 import PanelCola from './componentes/PanelCola.vue';
 import PanelStl from './componentes/PanelStl.vue';
@@ -123,7 +124,7 @@ onMounted(async () => {
   <div class="app" @dragover.prevent="arrastrando = true" @dragleave.self="arrastrando = false" @drop.prevent="soltar">
     <aside>
       <section class="nuevo">
-        <h1>Miniaturas</h1>
+        <h1><img :src="icono" alt="" />Miniaturas</h1>
         <fieldset class="selector">
           <legend>Modelo</legend>
           <label v-for="(nombre, id) in NOMBRE_MODELO" :key="id"><input v-model="modelo" type="radio" :value="id" />{{ nombre }}</label>

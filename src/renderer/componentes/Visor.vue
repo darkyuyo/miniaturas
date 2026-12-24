@@ -24,7 +24,7 @@ let pendiente = 0;
 const escena = new THREE.Scene();
 const camara = new THREE.PerspectiveCamera(35, 1, 0.01, 100);
 const arcilla = new THREE.MeshStandardMaterial({ color: 0xb9b4aa, roughness: 0.75, side: THREE.DoubleSide });
-const marca = new THREE.Mesh(new THREE.CircleGeometry(1, 64).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xe0a458, transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthWrite: false }));
+const marca = new THREE.Mesh(new THREE.CircleGeometry(1, 64).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xb18cff, transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthWrite: false }));
 const disco = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 1, 96), new THREE.MeshStandardMaterial({ color: 0xb9b4aa, roughness: 0.75 }));
 const originales = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
 

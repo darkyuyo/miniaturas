@@ -245,7 +245,9 @@ function crearVentana(): void {
     minWidth: 900,
     minHeight: 600,
     title: 'Miniaturas',
-    backgroundColor: '#16181c',
+    backgroundColor: '#120c1e',
+    // Instalada, usa el icono del propio .exe.
+    ...(app.isPackaged ? {} : { icon: join(app.getAppPath(), 'recursos', 'icono.png') }),
     autoHideMenuBar: true,
     webPreferences: { preload: join(aqui, '../preload/index.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
