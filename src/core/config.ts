@@ -13,6 +13,8 @@ export interface Config {
   carpetaPersonajes?: string;
   /** Modelo que aparece elegido al abrir la app. */
   modelo?: Modelo;
+  /** Ruta de blender.exe. Si falta, se busca en Archivos de programa. */
+  rutaBlender?: string;
 }
 
 export const RUTA_CONFIG = join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'Miniaturas', 'config.json');
@@ -51,6 +53,9 @@ export function validarConfig(datos: unknown): Config {
   }
   if (c.modelo !== undefined && c.modelo !== 'pixal3d' && c.modelo !== 'trellis2') {
     throw new ErrorApp('CONFIG_INVALIDA', 'El modelo configurado no existe. Usa pixal3d o trellis2.');
+  }
+  if (c.rutaBlender !== undefined && (typeof c.rutaBlender !== 'string' || !isAbsolute(c.rutaBlender) || !/\.exe$/i.test(c.rutaBlender))) {
+    throw new ErrorApp('CONFIG_INVALIDA', 'La ruta de Blender debe ser completa y terminar en .exe.');
   }
   return c;
 }

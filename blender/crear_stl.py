@@ -1,0 +1,273 @@
+"""De GLB a STL imprimible, en milímetros.
+
+Uso: blender -b --factory-startup --python-exit-code 1 -P crear_stl.py -- opciones.json
+Escribe en la salida líneas "@@{json}" con el avance y, al final, el informe.
+"""
+import json
+import os
+import sys
+import time
+
+import bpy
+import numpy as np
+import openvdb as vdb
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from malla import componentes, escribir_stl, volumenes  # noqa: E402
+from validar_stl import validar  # noqa: E402
+
+APOYO = 0.5  # Lo que esté a menos de esto del suelo se apoya en la base.
+SELLO = 0.15  # Radio con el que se cierran huecos si la malla está abierta.
+SALIENTE = (0.3, 1.3)  # Entre estos mm que sobresale una parte fina, se le exige de nada a todo el grosor.
+RESTO = 0.5  # Las piezas sueltas de menos de estos mm³ se borran del resultado.
+MOTA = 1.0  # Y las de menos de estos mm de lado, antes de engrosarlas.
+MAX_VOXELES = 80e6
+
+
+def emitir(**datos):
+    print("@@" + json.dumps(datos), flush=True)
+
+
+def etapa(texto):
+    emitir(etapa=texto)
+
+
+def cargar_glb(ruta):
+    # La escena inicial de Blender trae un cubo: hay que vaciarla.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.gltf(filepath=ruta)
+    vs, ts, base = [], [], 0
+    for o in bpy.context.scene.objects:
+        if o.type != "MESH":
+            continue
+        m = o.data
+        m.calc_loop_triangles()
+        v = np.empty(len(m.vertices) * 3, np.float32)
+        m.vertices.foreach_get("co", v)
+        t = np.empty(len(m.loop_triangles) * 3, np.int32)
+        m.loop_triangles.foreach_get("vertices", t)
+        mundo = np.array(o.matrix_world)
+        vs.append(v.reshape(-1, 3) @ mundo[:3, :3].T + mundo[:3, 3])
+        ts.append(t.reshape(-1, 3) + base)
+        base += len(m.vertices)
+    if not base or not sum(len(t) for t in ts):
+        raise ValueError("El GLB no contiene ninguna malla")
+    v, inv = np.unique(np.concatenate(vs), axis=0, return_inverse=True)
+    return v, inv.reshape(-1)[np.concatenate(ts)]
+
+
+class Rejilla:
+    """Pasa de mallas a campos de distancia (negativos por dentro) y al revés."""
+
+    def __init__(self, minimo, maximo, voxel, banda):
+        self.voxel, self.banda = voxel, banda
+        self.origen = np.floor(np.asarray(minimo) / voxel).astype(int)
+        self.forma = tuple(np.ceil(np.asarray(maximo) / voxel).astype(int) - self.origen + 1)
+        self.transf = vdb.createLinearTransform(voxelSize=voxel)
+
+    def campo(self, v, t, banda=None):
+        g = vdb.FloatGrid.createLevelSetFromPolygons(
+            v.astype(np.float32), triangles=t.astype(np.uint32), transform=self.transf, halfWidth=banda or self.banda
+        )
+        a = np.empty(self.forma, np.float32)
+        g.copyToArray(a, ijk=tuple(int(i) for i in self.origen))
+        return a
+
+    def malla(self, campo, iso=0.0):
+        fondo = self.banda * self.voxel
+        g = vdb.FloatGrid(fondo)
+        g.transform = self.transf
+        # Un valor justo en la superficie genera triángulos degenerados.
+        a = np.where(np.abs(campo - iso) < 1e-4, iso + 1e-4, campo).astype(np.float32)
+        g.copyFromArray(a, ijk=tuple(int(i) for i in self.origen))
+        v, t, q = g.convertToPolygons(isovalue=iso, adaptivity=0)
+        t = np.concatenate([t.reshape(-1, 3), q[:, [0, 1, 2]], q[:, [0, 2, 3]]]).astype(np.int64)
+        if len(t) and volumenes(v, t).sum() < 0:
+            t = t[:, ::-1]
+        return v, t
+
+    def eje(self, i):
+        return ((np.arange(self.forma[i]) + self.origen[i]) * self.voxel).astype(np.float32)
+
+
+def sin_huecos(v, t):
+    """Quita las superficies interiores (volumen negativo): el modelo queda macizo."""
+    e = componentes(len(v), t)
+    return t[np.bincount(e, volumenes(v, t))[e] > 0]
+
+
+def sin_restos(v, t):
+    """Borra las piezas sueltas diminutas del modelo original."""
+    e = componentes(len(v), t)
+    n = e.max() + 1
+    lo, hi = np.full((n, 3), np.inf), np.full((n, 3), -np.inf)
+    for i in range(3):
+        np.minimum.at(lo, e, v[t[:, i]])
+        np.maximum.at(hi, e, v[t[:, i]])
+    lado = (hi - lo).max(axis=1)
+    queda = (lado >= MOTA) | (lado == lado.max())
+    return v, t[queda[e]], int((~queda).sum())
+
+
+def bordes_abiertos(v, t):
+    a = np.sort(np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]), 1).astype(np.int64)
+    return bool((np.unique(a[:, 0] * len(v) + a[:, 1], return_counts=True)[1] == 1).any())
+
+
+def cerrar(r, v, t):
+    """Campo macizo del modelo. Si la malla tiene huecos que la vacían, los sella."""
+    campo, sellado = r.campo(v, t), False
+    if bordes_abiertos(v, t):
+        va, ta = r.malla(campo, SELLO)
+        vb, tb = r.malla(r.campo(va, sin_huecos(va, ta)), -SELLO)
+        if len(tb):
+            otro = r.campo(vb, tb)
+            # Si los huecos no cambian el volumen, se conserva la malla original, con más detalle.
+            if (otro < 0).sum() > 1.1 * (campo < 0).sum():
+                campo, sellado = otro, True
+    vc, tc = r.malla(campo)
+    macizo = sin_huecos(vc, tc)
+    return (r.campo(vc, macizo) if len(macizo) < len(tc) else campo), sellado
+
+
+def por_ejes(a, radio, juntar):
+    """Aplica juntar(acumulado, desplazado) en una ventana cúbica, eje por eje."""
+    for eje in range(3):
+        b = np.moveaxis(a, eje, 0)
+        c = b.copy()
+        for k in range(1, radio + 1):
+            juntar(c[k:], b[:-k], out=c[k:])
+            juntar(c[:-k], b[k:], out=c[:-k])
+        a = np.moveaxis(c, 0, eje)
+    return a
+
+
+def engrosar(r, campo, minimo, estricto):
+    """Empuja hacia fuera la superficie de las partes finas, solo lo que les falta.
+
+    En modo normal la exigencia crece con lo que sobresale la parte: un borde pegado al
+    cuerpo conserva su forma y una espada o una tela suelta llega al grosor completo.
+    """
+    radio = minimo / 2
+    desde, hasta = (0.0, 0.1) if estricto else SALIENTE
+    banda = int(np.ceil((radio + hasta) / r.voxel)) + 2
+    v, t = r.malla(campo, -radio)
+    if len(t):
+        exigencia = (r.campo(v, t, banda) - radio - desde) / (hasta - desde)
+        np.clip(exigencia, 0, 1, out=exigencia)
+    else:
+        exigencia = np.ones(r.forma, np.float32)
+    # Una lámina más fina que un vóxel no tiene interior y saldría agujereada: se le da un mínimo.
+    hondo = por_ejes(np.maximum(-campo, 0), 1, np.maximum)
+    campo = np.where(hondo < 0.6 * r.voxel, np.minimum(campo, np.abs(campo) - 0.6 * r.voxel), campo)
+    dentro = campo < 0.6 * r.voxel
+    if not (dentro & (exigencia > 0)).any():
+        return campo, False
+    # Medio grosor local: la mayor profundidad que hay cerca.
+    medio = por_ejes(np.where(dentro, np.maximum(-campo, 0), 0), int(round(radio * 0.8 / r.voxel)), np.maximum)
+    falta = np.where(dentro, exigencia * np.maximum(radio - medio, 0), 0).astype(np.float32)
+    peso = dentro.astype(np.float32)
+    for _ in range(2):
+        falta, peso = por_ejes(falta, 3, np.add), por_ejes(peso, 3, np.add)
+        maximo = max(float(peso.max()), 1e-6)
+        falta /= maximo
+        peso /= maximo
+    empuje = np.divide(falta, peso, out=np.zeros_like(falta), where=peso > 1e-5)
+    return campo - np.minimum(empuje * 1.1, radio), True
+
+
+def poner_base(r, campo, diametro, grosor):
+    z = r.eje(2)
+    suelo = int(np.searchsorted(z, 0))
+    tope = int(np.searchsorted(z, APOYO))
+    # Lo que casi toca el suelo se prolonga hasta la base, salvo puntas que dejarían pelillos.
+    planta = campo[:, :, suelo : tope + 1].min(axis=2)
+    nucleo = (planta < -0.15).astype(np.float32)[:, :, None]
+    cerca = por_ejes(nucleo, int(np.ceil(0.4 / r.voxel)), np.maximum)[:, :, 0] > 0
+    pilar = np.where(cerca, planta - 0.1, r.banda * r.voxel)
+    campo[:, :, z < -grosor / 2] = r.banda * r.voxel
+    zona = (z >= -grosor / 2) & (z <= APOYO)
+    # Al subir se estrecha, para que el pilar no asome por fuera del pie.
+    campo[:, :, zona] = np.minimum(campo[:, :, zona], pilar[:, :, None] + np.maximum(z[zona], 0) * 0.5)
+    contacto = float((pilar < 0).sum()) * r.voxel**2
+    x, y = r.eje(0)[:, None, None], r.eje(1)[None, :, None]
+    lado = np.sqrt(x * x + y * y) - diametro / 2
+    alto = np.abs(z + grosor / 2)[None, None, :] - grosor / 2
+    disco = np.where(
+        (lado > 0) & (alto > 0), np.hypot(np.maximum(lado, 0), np.maximum(alto, 0)), np.maximum(lado, alto)
+    )
+    return np.minimum(campo, disco), contacto
+
+
+def principal():
+    with open(sys.argv[sys.argv.index("--") + 1], encoding="utf8") as f:
+        op = json.load(f)
+    inicio = time.time()
+    voxel, minimo = op["voxel"], op["grosorMinimo"]
+    base = op.get("base")
+
+    etapa("Abriendo el modelo")
+    v, t = cargar_glb(op["entrada"])
+    giro = np.radians(op.get("inclinacion", 0))  # Positivo: hacia delante (-Y).
+    c, s = np.cos(giro), np.sin(giro)
+    v = v @ np.array([[1, 0, 0], [0, c, -s], [0, s, c]]).T
+    alto = np.ptp(v[:, 2])
+    if not alto > 0:
+        raise ValueError("El modelo no tiene altura")
+    # "cabeza" es la altura marcada a mano, como fracción del total.
+    v = (v - [0, 0, v[:, 2].min()]) * (op["altura"] / (alto * op.get("cabeza", 1)))
+    pies = v[v[:, 2] < max(1.0, op["altura"] * 0.04)]
+    centro = (pies.min(0) + pies.max(0)) / 2
+    v -= [centro[0], centro[1], 0]
+
+    v, t, restos = sin_restos(v, t)
+
+    # Las figuras grandes usan vóxeles mayores para no agotar la memoria.
+    voxel = max(voxel, float(np.prod(np.ptp(v, axis=0) + 4) / MAX_VOXELES) ** (1 / 3))
+    banda = int(np.ceil((minimo / 2 + 0.1) / voxel)) + 3
+    margen = minimo + (banda + 2) * voxel
+    lo, hi = v.min(0) - margen, v.max(0) + margen
+    if base:
+        radio = base["diametro"] / 2 + 5 * voxel
+        lo = np.minimum(lo, [-radio, -radio, -base["grosor"] - 5 * voxel])
+        hi = np.maximum(hi, [radio, radio, 0])
+    r = Rejilla(lo, hi, voxel, banda)
+
+    etapa("Cerrando la malla")
+    campo, abierta = cerrar(r, v, t)
+    if not (campo < 0).any():
+        raise ValueError("El modelo no tiene volumen")
+    etapa("Engrosando las partes finas")
+    campo, engrosados = engrosar(r, campo, minimo, op.get("estricto", False))
+    contacto = None
+    if base:
+        etapa("Uniendo la base")
+        campo, contacto = poner_base(r, campo, base["diametro"], base["grosor"])
+
+    etapa("Creando el STL")
+    v, t = r.malla(campo)
+    e = componentes(len(v), t)
+    vol = np.bincount(e, volumenes(v, t))
+    # Fuera quedan los huecos internos (volumen negativo) y los restos diminutos.
+    t = t[(vol[e] >= RESTO) | (vol[e] == vol.max())]
+    escribir_stl(op["salida"], v, t)
+
+    etapa("Comprobando el STL")
+    informe = validar(op["salida"])
+    informe.update(
+        mallaAbierta=bool(abierta),
+        engrosado=engrosados,
+        restosBorrados=restos + int(((vol > 0) & (vol < RESTO)).sum()),
+        contacto=contacto,
+        voxel=round(voxel, 3),
+        segundos=round(time.time() - inicio, 1),
+    )
+    emitir(informe=informe)
+
+
+try:
+    principal()
+except (ValueError, MemoryError) as error:
+    emitir(error="memoria" if isinstance(error, MemoryError) else str(error))
+    sys.exit(2)

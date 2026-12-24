@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
+import { OPCIONES_STL } from '../core/opciones.ts';
+import type { OpcionesStl, Version } from '../core/blender.ts';
 import type { EstadoCola } from '../core/cola.ts';
 import type { InfoComfy } from '../core/comfy.ts';
 import type { Personaje } from '../core/historial.ts';
 import type { Modelo } from '../core/workflow.ts';
-import type { Ajustes } from '../preload/api.ts';
+import type { Ajustes, EstadoStl, VersionVista } from '../preload/api.ts';
 import { fallo, NOMBRE_MODELO, pedir, tiempo, urlDe } from './api.ts';
 import DialogoAjustes from './componentes/DialogoAjustes.vue';
 import PanelCola from './componentes/PanelCola.vue';
+import PanelStl from './componentes/PanelStl.vue';
 import Visor from './componentes/Visor.vue';
 
 const cola = ref<EstadoCola>({ trabajos: [] });
@@ -21,6 +24,39 @@ const probando = ref(false);
 const arrastrando = ref(false);
 const exportado = ref<string>();
 const vistos = new Set<string>();
+const versiones = ref<VersionVista[]>([]);
+/** Versión que se ve; undefined es el modelo original. */
+const nombreVersion = ref<string>();
+const version = computed(() => versiones.value.find((v) => v.nombre === nombreVersion.value));
+const opciones = ref<OpcionesStl>({ ...OPCIONES_STL });
+const marcando = ref(false);
+const trabajoStl = ref<EstadoStl>();
+
+watch(elegido, async (carpeta) => {
+  versiones.value = [];
+  nombreVersion.value = undefined;
+  marcando.value = false;
+  opciones.value = { ...OPCIONES_STL };
+  if (!carpeta) return;
+  const lista = (await pedir('stl:versiones', carpeta)) ?? [];
+  if (elegido.value !== carpeta) return;
+  versiones.value = lista;
+  // Se parte de lo último que se usó con este personaje.
+  if (lista[0]) opciones.value = { ...lista[0].opciones };
+});
+
+async function alCrearStl(carpeta: string, v: Version) {
+  const lista = (await pedir('stl:versiones', carpeta)) ?? [];
+  if (elegido.value !== carpeta) return;
+  versiones.value = lista;
+  nombreVersion.value = v.nombre;
+  exportado.value = undefined;
+}
+
+function marcar(cabeza: number) {
+  opciones.value = { ...opciones.value, cabeza };
+  marcando.value = false;
+}
 
 async function recargar() {
   personajes.value = (await pedir('personajes:listar')) ?? [];
@@ -51,7 +87,7 @@ function elegir(carpeta: string) {
 
 async function exportar() {
   exportado.value = undefined;
-  exportado.value = await pedir('personajes:exportar', elegido.value!);
+  exportado.value = await pedir('personajes:exportar', elegido.value!, nombreVersion.value);
 }
 
 function soltar(e: DragEvent) {
@@ -71,6 +107,8 @@ const fecha = (iso: string) => new Date(iso).toLocaleString('es', { dateStyle: '
 
 onMounted(async () => {
   window.api.alCambiarCola(recibirCola);
+  window.api.alCambiarStl((e) => (trabajoStl.value = e));
+  trabajoStl.value = await pedir('stl:estado');
   window.addEventListener('focus', probarComfy);
   void probarComfy();
   ajustes.value = await pedir('ajustes:leer');
@@ -124,10 +162,30 @@ onMounted(async () => {
     <main>
       <header v-if="elegido" class="barra">
         <h2>{{ elegido }}</h2>
-        <button @click="pedir('personajes:abrir', elegido)">Abrir carpeta</button>
-        <button class="principal" @click="exportar">Exportar GLB</button>
+        <label v-if="versiones.length" class="version">
+          Ver
+          <select v-model="nombreVersion">
+            <option :value="undefined">Original</option>
+            <option v-for="v in versiones" :key="v.nombre" :value="v.nombre">STL {{ v.nombre }} · {{ v.opciones.altura }} mm</option>
+          </select>
+        </label>
+        <button @click="pedir('personajes:abrir', elegido, nombreVersion)">Abrir carpeta</button>
+        <button :class="{ principal: version }" @click="exportar">{{ version ? 'Exportar STL' : 'Exportar GLB' }}</button>
       </header>
-      <Visor :carpeta="elegido" />
+      <div class="trabajo-3d">
+        <Visor :carpeta="elegido" :version="nombreVersion" :inclinacion="opciones.inclinacion" :cabeza="opciones.cabeza" :altura="opciones.altura" :base="opciones.base" :marcando="marcando && !version" @marcar="marcar" />
+        <PanelStl
+          v-if="elegido"
+          :key="elegido"
+          v-model:opciones="opciones"
+          v-model:marcando="marcando"
+          :carpeta="elegido"
+          :version="version"
+          :trabajo="trabajoStl"
+          @creado="alCrearStl(elegido, $event)"
+          @original="nombreVersion = undefined"
+        />
+      </div>
       <div v-if="fallo" class="aviso error" role="alert">
         <div>
           <p>{{ fallo.mensaje }}</p>
@@ -139,7 +197,7 @@ onMounted(async () => {
         <button class="texto" @click="fallo = undefined">Cerrar</button>
       </div>
       <div v-else-if="exportado" class="aviso" role="status">
-        <p>GLB exportado en {{ exportado }}</p>
+        <p>Archivo exportado en {{ exportado }}</p>
         <button class="texto" @click="exportado = undefined">Cerrar</button>
       </div>
     </main>

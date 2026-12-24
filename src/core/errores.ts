@@ -10,6 +10,8 @@ export type CodigoError =
   | 'CONFIG_INVALIDA'
   | 'PERSONAJE_INVALIDO'
   | 'EXPORTAR_FALLO'
+  | 'BLENDER_FALTA'
+  | 'BLENDER_FALLO'
   | 'CANCELADO';
 
 /** Error previsto, con un mensaje en español listo para mostrar. */

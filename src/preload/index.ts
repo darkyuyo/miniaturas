@@ -12,9 +12,14 @@ const CANALES: Record<keyof Canales, true> = {
   'personajes:listar': true,
   'personajes:exportar': true,
   'personajes:abrir': true,
+  'stl:versiones': true,
+  'stl:estado': true,
+  'stl:crear': true,
+  'stl:cancelar': true,
   'ajustes:leer': true,
   'ajustes:guardar': true,
   'ajustes:elegirCarpeta': true,
+  'ajustes:elegirBlender': true,
   'comfy:probar': true,
 };
 
@@ -24,6 +29,7 @@ const api: Api = {
     return ipcRenderer.invoke(canal, ...args);
   },
   alCambiarCola: (f) => void ipcRenderer.on('cola:cambio', (_e, estado) => f(estado)),
+  alCambiarStl: (f) => void ipcRenderer.on('stl:cambio', (_e, estado) => f(estado)),
   rutaDeArchivo: (f) => webUtils.getPathForFile(f),
 };
 

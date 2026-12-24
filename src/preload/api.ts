@@ -1,3 +1,4 @@
+import type { OpcionesStl, Version } from '../core/blender.ts';
 import type { EstadoCola } from '../core/cola.ts';
 import type { InfoComfy } from '../core/comfy.ts';
 import type { Config } from '../core/config.ts';
@@ -17,6 +18,18 @@ export interface Ajustes {
   carpetaPorDefecto: string;
 }
 
+/** Una versión con lo que la interfaz necesita ya calculado. */
+export interface VersionVista extends Version {
+  avisos: string[];
+  imprimible: boolean;
+}
+
+export interface EstadoStl {
+  carpeta: string;
+  etapa: string;
+  inicio: number;
+}
+
 export interface Canales {
   'cola:estado': () => EstadoCola;
   'cola:elegir': (modelo: Modelo) => void;
@@ -26,11 +39,17 @@ export interface Canales {
   'cola:reanudar': () => void;
   'cola:limpiar': () => void;
   'personajes:listar': () => Personaje[];
-  'personajes:exportar': (carpeta: string) => string | undefined;
-  'personajes:abrir': (carpeta: string) => void;
+  'personajes:exportar': (carpeta: string, version?: string) => string | undefined;
+  'personajes:abrir': (carpeta: string, version?: string) => void;
+  'stl:versiones': (carpeta: string) => VersionVista[];
+  'stl:estado': () => EstadoStl | undefined;
+  /** Devuelve undefined si se canceló. */
+  'stl:crear': (carpeta: string, opciones: OpcionesStl) => Version | undefined;
+  'stl:cancelar': () => void;
   'ajustes:leer': () => Ajustes;
   'ajustes:guardar': (config: Config) => Ajustes;
   'ajustes:elegirCarpeta': () => string | undefined;
+  'ajustes:elegirBlender': () => string | undefined;
   'comfy:probar': () => InfoComfy;
 }
 
@@ -39,5 +58,6 @@ export type Pedir = <C extends keyof Canales>(canal: C, ...args: Parameters<Cana
 export interface Api {
   pedir: Pedir;
   alCambiarCola: (f: (e: EstadoCola) => void) => void;
+  alCambiarStl: (f: (e: EstadoStl | undefined) => void) => void;
   rutaDeArchivo: (f: File) => string;
 }

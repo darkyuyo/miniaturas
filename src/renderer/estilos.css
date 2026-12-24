@@ -82,7 +82,25 @@ pre { margin: 4px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap;
 main { position: relative; display: flex; flex-direction: column; min-width: 0; }
 .barra { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--borde); }
 .barra h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; }
-.visor { position: relative; flex: 1; min-height: 0; background: radial-gradient(circle at 50% 45%, #3a3f48, var(--fondo) 75%); }
+.barra .version { display: flex; align-items: center; gap: 6px; color: var(--suave); }
+.barra .version select { color: var(--texto); }
+.trabajo-3d { flex: 1; display: flex; min-height: 0; }
+.panel-stl { width: 270px; flex: none; overflow-y: auto; padding: 16px; background: var(--panel); border-left: 1px solid var(--borde); display: grid; gap: 14px; align-content: start; }
+.panel-stl form, .panel-stl fieldset { display: grid; gap: 14px; border: 0; min-width: 0; }
+.panel-stl label { display: grid; gap: 4px; }
+.panel-stl .casilla { display: flex; align-items: start; gap: 8px; }
+.panel-stl .fila { justify-content: start; }
+.panel-stl .fila.menor { justify-content: space-between; }
+.panel-stl input[type='number'] { width: 100%; }
+.panel-stl input[type='range'], .panel-stl input[type='checkbox'] { accent-color: var(--acento); padding: 0; }
+.panel-stl [aria-pressed='true'] { border-color: var(--acento); color: var(--acento); }
+.panel-stl dl { display: grid; gap: 2px; margin: 0; }
+.panel-stl dt { color: var(--suave); font-size: 12px; }
+.panel-stl dd { margin: 0 0 6px; }
+.bien { color: var(--bien); }
+.avisos { display: grid; gap: 8px; color: var(--acento); }
+.visor.marcando canvas { cursor: crosshair; }
+.visor { position: relative; flex: 1; min-width: 0; min-height: 0; background: radial-gradient(circle at 50% 45%, #3a3f48, var(--fondo) 75%); }
 .lienzo { position: absolute; inset: 0; overflow: hidden; }
 .lienzo canvas { display: block; }
 .mensaje { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; text-align: center; }

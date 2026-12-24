@@ -67,14 +67,18 @@ export async function listarPersonajes(raiz: string): Promise<Personaje[]> {
   return lista.filter((p) => p !== undefined).sort((a, b) => b.creado.localeCompare(a.creado));
 }
 
-export async function rutaDe(raiz: string, carpeta: string, que: 'glb' | 'imagen'): Promise<string> {
+export async function rutaDe(raiz: string, carpeta: string, que: 'glb' | 'imagen' | 'stl', version?: string): Promise<string> {
   const f = await leerFicha(raiz, carpeta);
+  if (que === 'stl') {
+    if (!version || !/^v\d{3,}$/.test(version)) throw new ErrorApp('PERSONAJE_INVALIDO', 'La versión no es válida.');
+    return join(raiz, carpeta, 'versiones', version, 'miniatura.stl');
+  }
   return join(raiz, carpeta, que === 'glb' ? f.original.archivo : f.imagen);
 }
 
-/** Copia el GLB a otro lugar. El original nunca se toca. */
-export async function exportarGlb(raiz: string, carpeta: string, destino: string): Promise<void> {
-  const origen = await rutaDe(raiz, carpeta, 'glb');
+/** Copia el GLB, o el STL de una versión, a otro lugar. El original nunca se toca. */
+export async function exportar(raiz: string, carpeta: string, destino: string, version?: string): Promise<void> {
+  const origen = await rutaDe(raiz, carpeta, version ? 'stl' : 'glb', version);
   const [a, b] = await Promise.all([stat(origen), stat(destino).catch(() => undefined)]);
   if (resolve(origen).toLowerCase() === resolve(destino).toLowerCase() || (b && a.ino === b.ino && a.dev === b.dev)) {
     throw new ErrorApp('EXPORTAR_FALLO', 'Ese archivo es el original del personaje. Elige otro nombre o carpeta.');
@@ -85,6 +89,6 @@ export async function exportarGlb(raiz: string, carpeta: string, destino: string
     await rename(parcial, destino);
   } catch (e) {
     await rm(parcial, { force: true });
-    throw new ErrorApp('EXPORTAR_FALLO', `No pude guardar el GLB en ${destino}.`, String(e));
+    throw new ErrorApp('EXPORTAR_FALLO', `No pude guardar el archivo en ${destino}.`, String(e));
   }
 }

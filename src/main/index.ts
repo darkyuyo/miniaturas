@@ -1,14 +1,15 @@
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } from 'electron';
+import { avisosDe, buscarBlender, crearStl, esImprimible, listarVersiones } from '../core/blender.ts';
 import { Cola } from '../core/cola.ts';
 import { detectarComfy } from '../core/comfy.ts';
 import { carpetaPorDefecto, guardarConfig, leerConfig, type Config } from '../core/config.ts';
 import { ErrorApp } from '../core/errores.ts';
 import { generar } from '../core/generar.ts';
-import { exportarGlb, listarPersonajes, rutaDe } from '../core/historial.ts';
+import { exportar, listarPersonajes, rutaDe } from '../core/historial.ts';
 import type { Modelo } from '../core/workflow.ts';
-import type { Ajustes, Canales, Respuesta } from '../preload/api.ts';
+import type { Ajustes, Canales, EstadoStl, Respuesta } from '../preload/api.ts';
 
 const aqui = fileURLToPath(new URL('.', import.meta.url));
 const paginaLocal = pathToFileURL(join(aqui, '../renderer/index.html')).href;
@@ -47,6 +48,46 @@ const cola = new Cola(
   },
 );
 
+let stl: (EstadoStl & { control: AbortController; fin: Promise<unknown> }) | undefined;
+
+const estadoStl = (): EstadoStl | undefined => stl && { carpeta: stl.carpeta, etapa: stl.etapa, inicio: stl.inicio };
+
+function avisarStl(): void {
+  if (ventana && !ventana.isDestroyed()) ventana.webContents.send('stl:cambio', estadoStl());
+}
+
+const crear: Canales['stl:crear'] extends (...a: infer A) => infer R ? (...a: A) => Promise<R> : never = async (carpeta, opciones) => {
+  if (stl) throw new ErrorApp('BLENDER_FALLO', 'Ya se está creando un STL. Espera a que termine o cancélalo.');
+  const control = new AbortController();
+  const tarea = (async () => {
+    const config = await leerConfig();
+    return crearStl({
+      raiz: await raiz(config),
+      carpeta,
+      opciones,
+      blender: await buscarBlender(config.rutaBlender),
+      script: join(app.getAppPath(), 'blender', 'crear_stl.py'),
+      senal: control.signal,
+      alAvanzar: (etapa) => {
+        if (!stl || control.signal.aborted) return;
+        stl.etapa = etapa;
+        avisarStl();
+      },
+    });
+  })();
+  stl = { carpeta, etapa: 'Abriendo Blender', inicio: Date.now(), control, fin: tarea.catch(() => {}) };
+  avisarStl();
+  try {
+    return await tarea;
+  } catch (e) {
+    if (e instanceof ErrorApp && e.codigo === 'CANCELADO') return undefined;
+    throw e;
+  } finally {
+    stl = undefined;
+    avisarStl();
+  }
+};
+
 function validarModelo(m: unknown): Modelo {
   if (m !== 'pixal3d' && m !== 'trellis2') throw new ErrorApp('CONFIG_INVALIDA', 'El modelo no existe.');
   return m;
@@ -79,19 +120,29 @@ const acciones: { [C in keyof Canales]: (...a: Parameters<Canales[C]>) => Return
   'cola:reanudar': () => cola.reanudar(),
   'cola:limpiar': () => cola.limpiar(),
   'personajes:listar': async () => listarPersonajes(await raiz()),
-  'personajes:exportar': async (carpeta) => {
+  'personajes:exportar': async (carpeta, version) => {
     const base = await raiz();
-    await rutaDe(base, carpeta, 'glb');
+    await rutaDe(base, carpeta, version ? 'stl' : 'glb', version);
     const r = await dialog.showSaveDialog(ventana!, {
-      title: 'Exportar GLB',
-      defaultPath: join(app.getPath('downloads'), `${carpeta}.glb`),
-      filters: [{ name: 'Modelo 3D (GLB)', extensions: ['glb'] }],
+      title: version ? 'Exportar STL' : 'Exportar GLB',
+      defaultPath: join(app.getPath('downloads'), version ? `${carpeta} ${version}.stl` : `${carpeta}.glb`),
+      filters: [version ? { name: 'Malla para imprimir (STL)', extensions: ['stl'] } : { name: 'Modelo 3D (GLB)', extensions: ['glb'] }],
     });
     if (r.canceled) return undefined;
-    await exportarGlb(base, carpeta, r.filePath);
+    await exportar(base, carpeta, r.filePath, version);
     return r.filePath;
   },
-  'personajes:abrir': async (carpeta) => shell.showItemInFolder(await rutaDe(await raiz(), carpeta, 'glb')),
+  'personajes:abrir': async (carpeta, version) => shell.showItemInFolder(await rutaDe(await raiz(), carpeta, version ? 'stl' : 'glb', version)),
+  'stl:versiones': async (carpeta) =>
+    (await listarVersiones(await raiz(), carpeta)).map((v) => ({ ...v, avisos: avisosDe(v.informe, v.opciones), imprimible: esImprimible(v.informe) })),
+  'stl:estado': estadoStl,
+  'stl:crear': crear,
+  'stl:cancelar': () => {
+    if (!stl) return;
+    stl.etapa = 'Cancelando';
+    stl.control.abort();
+    avisarStl();
+  },
   'ajustes:leer': ajustes,
   'ajustes:guardar': async (config) => {
     await guardarConfig(config);
@@ -99,6 +150,10 @@ const acciones: { [C in keyof Canales]: (...a: Parameters<Canales[C]>) => Return
   },
   'ajustes:elegirCarpeta': async () => {
     const r = await dialog.showOpenDialog(ventana!, { title: 'Carpeta de personajes', properties: ['openDirectory', 'createDirectory'] });
+    return r.canceled ? undefined : r.filePaths[0];
+  },
+  'ajustes:elegirBlender': async () => {
+    const r = await dialog.showOpenDialog(ventana!, { title: 'Elegir blender.exe', properties: ['openFile'], filters: [{ name: 'Blender', extensions: ['exe'] }] });
     return r.canceled ? undefined : r.filePaths[0];
   },
   'comfy:probar': async () => detectarComfy((await leerConfig()).puertoComfy),
@@ -118,13 +173,13 @@ for (const [canal, accion] of Object.entries(acciones)) {
   });
 }
 
-/** mini://personaje/<carpeta>/<glb|imagen> */
+/** mini://personaje/<carpeta>/<glb|imagen> o mini://personaje/<carpeta>/stl/<versión> */
 async function servir(peticion: Request): Promise<Response> {
   try {
     const u = new URL(peticion.url);
-    const [carpeta, que, ...resto] = u.pathname.slice(1).split('/').map(decodeURIComponent);
-    if (u.host !== 'personaje' || !carpeta || (que !== 'glb' && que !== 'imagen') || resto.length) return new Response(null, { status: 404 });
-    const r = await net.fetch(pathToFileURL(await rutaDe(await raiz(), carpeta, que)).href);
+    const [carpeta, que, version, ...resto] = u.pathname.slice(1).split('/').map(decodeURIComponent);
+    if (u.host !== 'personaje' || !carpeta || (que !== 'glb' && que !== 'imagen' && que !== 'stl') || (version !== undefined) !== (que === 'stl') || resto.length) return new Response(null, { status: 404 });
+    const r = await net.fetch(pathToFileURL(await rutaDe(await raiz(), carpeta, que, version)).href);
     const headers = new Headers(r.headers);
     headers.set('Access-Control-Allow-Origin', '*');
     return new Response(r.body, { status: r.status, headers });
@@ -148,7 +203,7 @@ function crearVentana(): void {
   v.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   v.webContents.on('will-navigate', (e) => e.preventDefault());
   v.on('close', (e) => {
-    if (cierreConfirmado || !cola.ocupada) return;
+    if (cierreConfirmado || (!cola.ocupada && !stl)) return;
     e.preventDefault();
     void confirmarCierre(v);
   });
@@ -158,16 +213,17 @@ function crearVentana(): void {
 async function confirmarCierre(v: BrowserWindow): Promise<void> {
   const { response } = await dialog.showMessageBox(v, {
     type: 'question',
-    message: 'Hay personajes sin terminar',
-    detail: 'Si cierras ahora se cancela la generación en curso y se pierde la cola.',
-    buttons: ['Seguir generando', 'Cancelar y cerrar'],
+    message: 'Hay trabajo sin terminar',
+    detail: 'Si cierras ahora se cancela lo que está en curso y se pierde la cola.',
+    buttons: ['Seguir trabajando', 'Cancelar y cerrar'],
     defaultId: 0,
     cancelId: 0,
     noLink: true,
   });
   if (response !== 1) return;
   // Se da un margen a ComfyUI para que suelte el trabajo; después se cierra igual.
-  await Promise.race([cola.cerrar(), new Promise((ok) => setTimeout(ok, 5000))]);
+  stl?.control.abort();
+  await Promise.race([Promise.all([cola.cerrar(), stl?.fin]), new Promise((ok) => setTimeout(ok, 5000))]);
   cierreConfirmado = true;
   v.close();
 }

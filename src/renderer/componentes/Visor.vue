@@ -4,9 +4,11 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { urlDe } from '../api.ts';
 
-const props = defineProps<{ carpeta: string | undefined }>();
+const props = defineProps<{ carpeta: string | undefined; version?: string | undefined; inclinacion: number; cabeza?: number | undefined; altura: number; base: number; marcando: boolean }>();
+const emit = defineEmits<{ marcar: [fraccion: number] }>();
 const marco = useTemplateRef('marco');
 const conColor = ref(true);
 const estado = ref<'vacio' | 'cargando' | 'listo' | 'error'>('vacio');
@@ -22,6 +24,8 @@ let pendiente = 0;
 const escena = new THREE.Scene();
 const camara = new THREE.PerspectiveCamera(35, 1, 0.01, 100);
 const arcilla = new THREE.MeshStandardMaterial({ color: 0xb9b4aa, roughness: 0.75, side: THREE.DoubleSide });
+const marca = new THREE.Mesh(new THREE.CircleGeometry(1, 64).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xe0a458, transparent: true, opacity: 0.45, side: THREE.DoubleSide, depthWrite: false }));
+const disco = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 1, 96), new THREE.MeshStandardMaterial({ color: 0xb9b4aa, roughness: 0.75 }));
 const originales = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
 
 // Solo se dibuja cuando algo cambia, para dejarle la GPU a ComfyUI.
@@ -57,9 +61,64 @@ function vestir() {
   pintar();
 }
 
+/** Inclina el original como lo hará Blender y coloca la marca de la cabeza. */
+function colocar() {
+  if (!modelo) return;
+  if (!props.version) modelo.rotation.x = THREE.MathUtils.degToRad(props.inclinacion);
+  marca.visible = !props.version && props.cabeza !== undefined;
+  if (marca.visible) {
+    const caja = new THREE.Box3().setFromObject(modelo, true);
+    const t = caja.getSize(new THREE.Vector3());
+    caja.getCenter(marca.position);
+    marca.position.y = caja.min.y + t.y * props.cabeza!;
+    marca.scale.setScalar(Math.max(t.x, t.z) * 0.6);
+  }
+  colocarBase();
+  pintar();
+}
+
+/** Muestra la base donde la pondrá Blender: centrada bajo lo que está más cerca del suelo. */
+function colocarBase() {
+  disco.visible = !!modelo && !props.version && props.base > 0 && props.altura > 0;
+  if (!modelo || !disco.visible) return;
+  modelo.updateWorldMatrix(true, true);
+  const caja = new THREE.Box3().setFromObject(modelo, true);
+  const mm = ((caja.max.y - caja.min.y) * (props.cabeza ?? 1)) / props.altura;
+  const limite = caja.min.y + Math.max(1, props.altura * 0.04) * mm;
+  const pies = new THREE.Box3();
+  const p = new THREE.Vector3();
+  for (const malla of originales.keys()) {
+    const pos = malla.geometry.attributes.position!;
+    for (let i = 0; i < pos.count; i++) {
+      p.fromBufferAttribute(pos, i).applyMatrix4(malla.matrixWorld);
+      if (p.y < limite) pies.expandByPoint(p);
+    }
+  }
+  pies.getCenter(disco.position);
+  disco.position.y = caja.min.y - 1.5 * mm;
+  disco.scale.set(props.base * mm, 3 * mm, props.base * mm);
+}
+
+let inicioClic = { x: 0, y: 0 };
+function alPulsar(e: PointerEvent) {
+  inicioClic = { x: e.clientX, y: e.clientY };
+}
+function alClic(e: MouseEvent) {
+  // Un arrastre gira la cámara: solo cuenta un clic quieto.
+  if (!props.marcando || !modelo || !render || Math.hypot(e.clientX - inicioClic.x, e.clientY - inicioClic.y) > 4) return;
+  const r = render.domElement.getBoundingClientRect();
+  const rayo = new THREE.Raycaster();
+  rayo.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, 1 - ((e.clientY - r.top) / r.height) * 2), camara);
+  const punto = rayo.intersectObject(modelo, true)[0]?.point;
+  if (!punto) return;
+  const caja = new THREE.Box3().setFromObject(modelo, true);
+  emit('marcar', Math.min(1, Math.max(0.2, (punto.y - caja.min.y) / (caja.max.y - caja.min.y))));
+}
+
 function encuadrar() {
   if (!modelo) return;
   const caja = new THREE.Box3().setFromObject(modelo);
+  if (disco.visible) caja.expandByObject(disco);
   const { center, radius } = caja.getBoundingSphere(new THREE.Sphere());
   const vertical = THREE.MathUtils.degToRad(camara.fov / 2);
   const medio = Math.min(vertical, Math.atan(Math.tan(vertical) * camara.aspect));
@@ -74,8 +133,8 @@ function encuadrar() {
   pintar();
 }
 
-async function descargar(carpeta: string, senal: AbortSignal): Promise<ArrayBuffer> {
-  const r = await fetch(urlDe(carpeta, 'glb'), { signal: senal });
+async function descargar(url: string, senal: AbortSignal): Promise<ArrayBuffer> {
+  const r = await fetch(url, { signal: senal });
   if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
   const total = Number(r.headers.get('content-length')) || 0;
   let leido = 0;
@@ -89,17 +148,26 @@ async function descargar(carpeta: string, senal: AbortSignal): Promise<ArrayBuff
   return new Response(r.body.pipeThrough(conteo)).arrayBuffer();
 }
 
-async function cargar(carpeta: string | undefined) {
+async function abrir(carpeta: string, version: string | undefined, senal: AbortSignal): Promise<THREE.Object3D> {
+  const datos = await descargar(version ? urlDe(carpeta, 'stl', version) : urlDe(carpeta, 'glb'), senal);
+  if (!version) return (await new GLTFLoader().parseAsync(datos, '')).scene;
+  const malla = new THREE.Mesh(new STLLoader().parse(datos), new THREE.MeshStandardMaterial({ color: 0xb9b4aa, roughness: 0.75 }));
+  // El STL tiene la altura en Z.
+  malla.rotation.x = -Math.PI / 2;
+  return malla;
+}
+
+async function cargar(carpeta: string | undefined, version: string | undefined) {
   carga?.abort();
   const control = (carga = new AbortController());
   soltarModelo();
+  marca.visible = disco.visible = false;
   pintar();
   if (!carpeta) return void (estado.value = 'vacio');
   estado.value = 'cargando';
   porcentaje.value = 0;
   try {
-    const datos = await descargar(carpeta, control.signal);
-    const { scene } = await new GLTFLoader().parseAsync(datos, '');
+    const scene = await abrir(carpeta, version, control.signal);
     let n = 0;
     const mallas: THREE.Mesh[] = [];
     scene.traverse((o) => {
@@ -117,6 +185,7 @@ async function cargar(carpeta: string | undefined) {
     triangulos.value = n;
     escena.add(scene);
     vestir();
+    colocar();
     encuadrar();
     estado.value = 'listo';
   } catch {
@@ -139,7 +208,10 @@ onMounted(() => {
   luz.position.set(1, 1.5, 1);
   luz.target.position.set(0, 0, -1);
   camara.add(luz, luz.target);
-  escena.add(camara);
+  escena.add(camara, marca, disco);
+  marca.visible = disco.visible = false;
+  render.domElement.addEventListener('pointerdown', alPulsar);
+  render.domElement.addEventListener('click', alClic);
   controles = new OrbitControls(camara, render.domElement);
   controles.enableDamping = true;
   controles.addEventListener('change', pintar);
@@ -152,7 +224,8 @@ onMounted(() => {
     pintar();
   });
   observador.observe(el);
-  watch(() => props.carpeta, cargar, { immediate: true });
+  watch([() => props.carpeta, () => props.version], ([c, v]) => cargar(c, v), { immediate: true });
+  watch([() => props.inclinacion, () => props.cabeza, () => props.altura, () => props.base], colocar);
   watch(conColor, vestir);
 });
 
@@ -168,7 +241,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="visor">
+  <div class="visor" :class="{ marcando }">
     <div ref="marco" class="lienzo" />
     <div v-if="estado === 'vacio'" class="mensaje">
       <strong>Todavía no hay nada que ver</strong>
@@ -180,11 +253,11 @@ onBeforeUnmount(() => {
     <div v-else-if="estado === 'error'" class="mensaje" role="alert">
       <strong>No pude abrir este modelo</strong>
       <span>El archivo puede haberse movido, borrado o dañado.</span>
-      <button @click="cargar(carpeta)">Volver a intentar</button>
+      <button @click="cargar(carpeta, version)">Volver a intentar</button>
     </div>
     <template v-else>
       <div class="controles">
-        <div class="selector" role="group" aria-label="Aspecto del modelo">
+        <div v-if="!version" class="selector" role="group" aria-label="Aspecto del modelo">
           <button :aria-pressed="conColor" @click="conColor = true">Con color</button>
           <button :aria-pressed="!conColor" @click="conColor = false">Sin color</button>
         </div>

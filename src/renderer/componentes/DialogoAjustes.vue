@@ -10,6 +10,7 @@ const dialogo = useTemplateRef('dialogo');
 const puerto = ref(String(props.ajustes.config.puertoComfy ?? ''));
 const carpeta = ref(props.ajustes.config.carpetaPersonajes ?? '');
 const modelo = ref<Modelo>(props.ajustes.config.modelo ?? 'pixal3d');
+const blender = ref(props.ajustes.config.rutaBlender ?? '');
 const error = ref('');
 
 onMounted(() => dialogo.value!.showModal());
@@ -21,14 +22,21 @@ async function elegir() {
   else if (r.valor) carpeta.value = r.valor;
 }
 
+async function elegirBlender() {
+  const r = await window.api.pedir('ajustes:elegirBlender');
+  if (!r.ok) error.value = r.error.mensaje;
+  else if (r.valor) blender.value = r.valor;
+}
+
 async function guardar() {
-  const { puertoComfy: _p, carpetaPersonajes: _c, ...resto } = props.ajustes.config;
+  const { puertoComfy: _p, carpetaPersonajes: _c, rutaBlender: _b, ...resto } = props.ajustes.config;
   const p = puerto.value.trim();
   const r = await window.api.pedir('ajustes:guardar', {
     ...resto,
     modelo: modelo.value,
     // Se envía tal cual para que el proceso principal explique qué está mal.
     ...(p ? { puertoComfy: (/^\d+$/.test(p) ? Number(p) : p) as number } : {}),
+    ...(blender.value ? { rutaBlender: blender.value } : {}),
     ...(carpeta.value ? { carpetaPersonajes: carpeta.value } : {}),
   });
   if (!r.ok) return void (error.value = r.error.mensaje);
@@ -60,6 +68,14 @@ async function guardar() {
           <button v-if="carpeta" type="button" class="texto" @click="carpeta = ''">Usar la predeterminada</button>
         </div>
         <small>Al cambiarla, los personajes ya guardados se quedan en la carpeta anterior.</small>
+      </div>
+      <div class="campo">
+        <span id="etiqueta-blender">Blender</span>
+        <output class="ruta" aria-labelledby="etiqueta-blender">{{ blender || 'Buscar automáticamente' }}</output>
+        <div class="fila">
+          <button type="button" @click="elegirBlender">Elegir blender.exe</button>
+          <button v-if="blender" type="button" class="texto" @click="blender = ''">Buscar automáticamente</button>
+        </div>
       </div>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <footer>

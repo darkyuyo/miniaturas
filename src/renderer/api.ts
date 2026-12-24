@@ -20,5 +20,6 @@ export async function pedir<C extends keyof Canales>(canal: C, ...args: Paramete
 }
 
 export const NOMBRE_MODELO: Record<Modelo, string> = { pixal3d: 'Pixal3D', trellis2: 'TRELLIS.2' };
-export const urlDe = (carpeta: string, que: 'glb' | 'imagen') => `mini://personaje/${encodeURIComponent(carpeta)}/${que}`;
+export const urlDe = (carpeta: string, que: 'glb' | 'imagen' | 'stl', version?: string) =>
+  `mini://personaje/${encodeURIComponent(carpeta)}/${que}${version ? `/${version}` : ''}`;
 export const tiempo = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Cola, type Generador } from '../src/core/cola.ts';
 import { guardarConfig, leerConfig } from '../src/core/config.ts';
 import { ErrorApp } from '../src/core/errores.ts';
-import { exportarGlb, listarPersonajes, rutaDe } from '../src/core/historial.ts';
+import { exportar, listarPersonajes, rutaDe } from '../src/core/historial.ts';
 
 const resultado = (n: string) => ({ carpeta: `C:\\m\\${n}`, glb: '', bytes: 1, segundos: 2 });
 const estados = (c: Cola) => c.estado().trabajos.map((t) => t.estado);
@@ -102,9 +102,9 @@ describe('archivos', () => {
   it('exporta una copia y protege el original', async () => {
     await crear('Orco', '2026-02-01T00:00:00Z');
     await writeFile(join(dir, 'copia.glb'), 'viejo');
-    await exportarGlb(dir, 'Orco', join(dir, 'copia.glb'));
+    await exportar(dir, 'Orco', join(dir, 'copia.glb'));
     expect(await readFile(join(dir, 'copia.glb'), 'utf8')).toBe('Orco');
-    await expect(exportarGlb(dir, 'Orco', join(dir, 'orco', 'ORIGINAL.glb'))).rejects.toThrow(/es el original/);
+    await expect(exportar(dir, 'Orco', join(dir, 'orco', 'ORIGINAL.glb'))).rejects.toThrow(/es el original/);
     expect(await readFile(join(dir, 'Orco', 'original.glb'), 'utf8')).toBe('Orco');
   });
 
